@@ -3,6 +3,7 @@ import { format } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { Layout } from "@/components/layout/Layout";
 import { TraccarSyncPanel } from "@/components/frota/TraccarSyncPanel";
+import { TrajetoVeiculoPanel } from "@/components/frota/TrajetoVeiculoPanel";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -458,6 +459,9 @@ const Frota = () => {
         vehicle={transferirVehicle}
         onSuccess={refetchVehicles}
       />
+
+      {/* Trajeto pelas posições próprias (app, rastreador físico, Traccar legado) */}
+      <TrajetoVeiculoPanel vehicles={(vehicles ?? []).map((v) => ({ id: v.id, placa: v.placa }))} />
 
       {/* Painel GPS / Traccar */}
       <TraccarSyncPanel
