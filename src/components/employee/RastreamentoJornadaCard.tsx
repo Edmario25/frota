@@ -36,7 +36,7 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
   const [bateriaOk, setBateriaOk] = useState<boolean | null>(null);
   const [lerQr, setLerQr] = useState(false);
   /** Início pendente de consentimento: veículo atribuído (null) ou lido por QR. */
-  const [pendente, setPendente] = useState<{ id: string; placa: string | null; checkin: "atribuido" | "qr"; config?: any } | null>(null);
+  const [pendente, setPendente] = useState<{ id: string; placa: string | null; checkin: "atribuido" | "qr" | "beacon"; config?: any } | null>(null);
 
   useEffect(() => {
     if (j.ativa) bateriaSemRestricao().then(setBateriaOk);
@@ -174,10 +174,32 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
               <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 flex gap-2">
                 <Clock className="h-4 w-4 flex-shrink-0" />
                 <span className="flex-1">
-                  A última jornada foi encerrada sozinha ({j.encerradaAutomaticamente === "fim_turno" ? "fim do turno" : "veículo parado por muito tempo"}).
-                  Inicie de novo ao pegar o veículo.
+                  {j.encerradaAutomaticamente === "substituida"
+                    ? "Sua última jornada foi encerrada porque outro motorista iniciou jornada no mesmo veículo."
+                    : `A última jornada foi encerrada sozinha (${j.encerradaAutomaticamente === "fim_turno" ? "fim do turno" : "veículo parado por muito tempo"}).`}
+                  {" "}Inicie de novo ao pegar o veículo.
                 </span>
                 <button onClick={() => j.dispensarAvisoEncerramento()} className="font-semibold">OK</button>
+              </div>
+            )}
+            {j.sugestaoVeiculo && (
+              <div className="rounded-xl border border-blue-200 bg-blue-50 px-3 py-3 text-sm text-blue-900 space-y-2">
+                <p className="flex items-center gap-2 font-semibold">
+                  <Bluetooth className="h-4 w-4" /> Iniciar jornada neste veículo? · {j.sugestaoVeiculo.placa ?? "veículo"}
+                </p>
+                <p className="text-xs">O celular está perto do beacon deste veículo.</p>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => pedirInicio({ id: j.sugestaoVeiculo!.vehicle_id, placa: j.sugestaoVeiculo!.placa, checkin: "beacon" })}
+                    disabled={ocupado}
+                    className="flex-1 rounded-lg bg-green-600 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                  >
+                    Iniciar jornada
+                  </button>
+                  <button onClick={() => j.dispensarSugestao()} className="rounded-lg border border-blue-300 px-3 py-2 text-xs">
+                    Agora não
+                  </button>
+                </div>
               </div>
             )}
             <p className="text-sm text-slate-500">

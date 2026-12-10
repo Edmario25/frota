@@ -11,13 +11,17 @@ import android.content.Context;
 import android.os.ParcelUuid;
 import android.util.SparseArray;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
-import java.util.Collections;
+import java.util.ArrayList;
+import java.util.List;
+
+import org.json.JSONObject;
 
 /**
  * Scan do beacon do veículo COM FILTRO no próprio Android.
@@ -31,6 +35,9 @@ import java.util.Collections;
  *   iBeacon   → manufacturer data da Apple (0x004C): 02 15 + UUID [+ major + minor]
  *   Eddystone → service data 0xFEAA: quadro 00 + namespace + instância
  *   MAC       → endereço do aparelho
+ *
+ * Aceita um beacon (campos no próprio call) ou vários em `beacons: [...]` —
+ * sem jornada, o app procura os beacons da frota toda para sugerir a jornada.
  *
  * As permissões (BLUETOOTH_SCAN / localização) são pedidas antes pelo plugin
  * bluetooth-le (initialize). Usado em src/lib/rastreamento/beacon.ts.
@@ -60,9 +67,23 @@ public class ScannerBeaconPlugin extends Plugin {
             return;
         }
 
-        ScanFilter filtro;
+        List<ScanFilter> filtros = new ArrayList<>();
+        JSArray lista = call.getArray("beacons", null);
         try {
-            filtro = montarFiltro(call);
+            if (lista != null) {
+                for (int i = 0; i < lista.length(); i++) {
+                    JSONObject b = lista.optJSONObject(i);
+                    if (b == null) continue;
+                    try {
+                        filtros.add(montarFiltro(new Campos(b)));
+                    } catch (IllegalArgumentException ignorado) {
+                        // Cadastro inválido de um veículo não impede os outros.
+                    }
+                }
+                if (filtros.isEmpty()) throw new IllegalArgumentException("Nenhum beacon válido.");
+            } else {
+                filtros.add(montarFiltro(new Campos(call.getData())));
+            }
         } catch (IllegalArgumentException e) {
             call.reject(e.getMessage(), "CADASTRO_INVALIDO");
             return;
@@ -104,7 +125,7 @@ public class ScannerBeaconPlugin extends Plugin {
         };
 
         try {
-            scanner.startScan(Collections.singletonList(filtro), ajustes, callback);
+            scanner.startScan(filtros, ajustes, callback);
             call.resolve();
         } catch (SecurityException e) {
             callback = null;
@@ -134,7 +155,19 @@ public class ScannerBeaconPlugin extends Plugin {
         callback = null;
     }
 
-    private ScanFilter montarFiltro(PluginCall call) {
+    /** Leitura dos campos do cadastro, venha do call ou de um item da lista. */
+    private static class Campos {
+        private final JSONObject o;
+        Campos(JSONObject o) { this.o = o; }
+        String getString(String k, String padrao) {
+            return o.has(k) && !o.isNull(k) ? o.optString(k, padrao) : padrao;
+        }
+        Integer getInt(String k) {
+            return o.has(k) && !o.isNull(k) ? Integer.valueOf(o.optInt(k)) : null;
+        }
+    }
+
+    private ScanFilter montarFiltro(Campos call) {
         String tipo = call.getString("tipo", "");
         ScanFilter.Builder f = new ScanFilter.Builder();
 

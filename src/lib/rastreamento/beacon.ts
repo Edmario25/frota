@@ -182,7 +182,7 @@ interface PluginBle {
 }
 
 interface PluginScannerNativo {
-  iniciar(o: BeaconCadastrado): Promise<void>;
+  iniciar(o: BeaconCadastrado | { beacons: BeaconCadastrado[] }): Promise<void>;
   parar(): Promise<void>;
   addListener(evento: string, f: (r: any) => void): Promise<{ remove: () => Promise<void> }>;
 }
@@ -212,19 +212,24 @@ export class ScannerBeacon {
   private ouvinteFalha: { remove: () => Promise<void> } | null = null;
   private nativo: PluginScannerNativo | null = null;
   private relogio: ReturnType<typeof setInterval> | null = null;
-  private ultimoAviso = 0;
-  private readonly beacon: BeaconCadastrado;
-  private readonly aoVer: (ms: number, rssi: number | null) => void;
+  private ultimoAviso = new Map<number, number>();
+  private readonly beacons: BeaconCadastrado[];
+  private readonly aoVer: (ms: number, rssi: number | null, beacon: BeaconCadastrado) => void;
   private readonly aoMudar: (s: StatusBeacon, erro: string | null) => void;
 
+  /** Um beacon (o do veículo da jornada) ou vários (a frota, sem jornada). */
   constructor(
-    beacon: BeaconCadastrado,
-    aoVer: (ms: number, rssi: number | null) => void,
+    beacons: BeaconCadastrado | BeaconCadastrado[],
+    aoVer: (ms: number, rssi: number | null, beacon: BeaconCadastrado) => void,
     aoMudar: (s: StatusBeacon, erro: string | null) => void = () => {},
   ) {
-    this.beacon = beacon;
+    this.beacons = Array.isArray(beacons) ? beacons : [beacons];
     this.aoVer = aoVer;
     this.aoMudar = aoMudar;
+  }
+
+  private get alvoNativo() {
+    return this.beacons.length === 1 ? this.beacons[0] : { beacons: this.beacons };
   }
 
   private mudar(s: StatusBeacon, erro: string | null = null) {
@@ -243,12 +248,14 @@ export class ScannerBeacon {
         this.mudar("indisponivel", "Bluetooth desligado. Ligue para o app reconhecer o veículo.");
         return false;
       }
+      if (this.beacons.length === 0) { this.mudar("desligado"); return false; }
       const aoResultado = (r: ResultadoScan) => {
-        if (!ehOBeacon(r, this.beacon)) return;
+        const i = this.beacons.findIndex((b) => ehOBeacon(r, b));
+        if (i < 0) return;
         const agora = Date.now();
-        if (agora - this.ultimoAviso < AVISO_MIN_MS) return;
-        this.ultimoAviso = agora;
-        this.aoVer(agora, typeof r.rssi === "number" ? r.rssi : null);
+        if (agora - (this.ultimoAviso.get(i) ?? 0) < AVISO_MIN_MS) return;
+        this.ultimoAviso.set(i, agora);
+        this.aoVer(agora, typeof r.rssi === "number" ? r.rssi : null, this.beacons[i]);
       };
       this.nativo = pluginNativo();
       if (this.nativo) {
@@ -258,8 +265,8 @@ export class ScannerBeacon {
           aoResultado({ device: { deviceId: r?.deviceId }, rssi: r?.rssi, manufacturerData: r?.manufacturerData, serviceData: r?.serviceData }));
         this.ouvinteFalha = await n.addListener("falhaScan", (r: any) =>
           this.mudar("indisponivel", `O scan Bluetooth falhou (código ${r?.codigo ?? "?"}).`));
-        await n.iniciar(this.beacon);
-        this.relogio = setInterval(() => { void n.iniciar(this.beacon).catch(() => {}); }, REINICIAR_MS);
+        await n.iniciar(this.alvoNativo);
+        this.relogio = setInterval(() => { void n.iniciar(this.alvoNativo).catch(() => {}); }, REINICIAR_MS);
       } else {
         this.ouvinte = await ble.addListener("onScanResult", aoResultado);
         await this.ligarScan(ble);
@@ -277,7 +284,7 @@ export class ScannerBeacon {
   private ligarScan(ble: PluginBle) {
     return ble.requestLEScan({
       // Eddystone pode filtrar pelo serviço (funciona com a tela apagada).
-      services: this.beacon.tipo === "eddystone" ? [EDDYSTONE_UUID] : [],
+      services: this.beacons.every((b) => b.tipo === "eddystone") ? [EDDYSTONE_UUID] : [],
       allowDuplicates: true,
       scanMode: SCAN_MODE_LOW_POWER,
     });

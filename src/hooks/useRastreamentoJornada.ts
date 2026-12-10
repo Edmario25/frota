@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import {
   assinar, obterEstado, iniciarJornada, encerrarJornada, sincronizarAgora,
-  responderPergunta, retomarDirigindo, buscarConfigRastreamento, dispensarAvisoEncerramento,
+  responderPergunta, retomarDirigindo, buscarConfigRastreamento, dispensarAvisoEncerramento, dispensarSugestao,
 } from "@/lib/rastreamento/jornada";
 
 /** Estado e ações da jornada de rastreamento do App Motorista. */
@@ -16,5 +16,6 @@ export function useRastreamentoJornada() {
     retomarDirigindo,
     buscarConfigRastreamento,
     dispensarAvisoEncerramento,
+    dispensarSugestao,
   };
 }

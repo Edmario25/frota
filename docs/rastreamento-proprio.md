@@ -239,10 +239,41 @@ anúncio o tempo todo por privacidade e não deixam configurar UUID/major/minor.
                        $$select public.frota_processar_pendentes()$$);
   ```
 
+## Veículo emprestado, jornadas concorrentes e veículo sem jornada
+
+Migration `20261210000003_rastreamento_jornadas_concorrentes_avistamentos.sql`.
+
+- **Emprestado**: o beacon identifica o veículo, não a pessoa. Quem pega o veículo
+  emprestado (B) inicia a jornada lendo o **QR** ou tocando em **"Iniciar jornada neste
+  veículo?"** quando o app vê o beacon (check-in `beacon`). Vale para qualquer veículo da
+  frota; o atalho do veículo atribuído continua só para o responsável. **CNH vencida**
+  (`employees.cnh_vencimento`) impede iniciar; sem data cadastrada não bloqueia.
+  Pontos, KM do trecho e infrações ficam com B (a infração usa o motorista da jornada
+  aberta naquele instante).
+- **Duas jornadas no mesmo veículo**: a **mais nova vale**. A anterior é encerrada no
+  início da nova (`encerramento_motivo = 'substituida'`), inclusive quando a anterior chega
+  depois por estar offline; os pontos dela depois da troca ficam `pessoal`; o gestor recebe
+  o alerta **jornada_substituida** (não quando é o mesmo motorista reabrindo); o app do
+  motorista anterior recebe `sessao_substituida` na próxima sincronização, encerra a jornada
+  e avisa "Outro motorista iniciou jornada no veículo".
+  Limitação: pontos do anterior que o servidor já processou antes de a jornada nova chegar
+  (celular de B offline) continuam contando.
+- **Veículo andando sem jornada**: sem jornada aberta, o app (aberto) procura os beacons da
+  frota toda (`frota_app_beacons_frota`). Ao ver um, sugere a jornada e guarda o
+  avistamento com a velocidade do GPS numa fila offline (`frota_app_registrar_avistamentos`).
+  Veículo a ≥ 15 km/h sem nenhuma jornada naquele momento → alerta **em_uso_sem_jornada**
+  ao gestor (no máximo 1 a cada 2 h por veículo). Limitações: só detecta se o celular de
+  alguém com o App Motorista estiver no veículo com o app aberto (sem jornada não há serviço
+  em segundo plano); veículo sem beacon e sem rastreador físico, dirigido por quem não tem o
+  app, continua invisível.
+- **Web**: cada trecho do trajeto tem a cor do motorista, com legenda (nome e km de cada
+  um); cinza continua sendo fora do veículo; tracejado, coletado sem sinal.
+
 ## Como aplicar (quando aprovar)
 
-1. **Banco**: rodar as migrations `20261210000001_rastreamento_proprio_posicoes.sql` e
-   `20261210000002_rastreamento_atribuicao_veiculo.sql`, nesta ordem, no SQL editor
+1. **Banco**: rodar as migrations `20261210000001_rastreamento_proprio_posicoes.sql`,
+   `20261210000002_rastreamento_atribuicao_veiculo.sql` e
+   `20261210000003_rastreamento_jornadas_concorrentes_avistamentos.sql`, nesta ordem, no SQL editor
    (idempotentes). Antes, em homologação se houver. Depois agendar
    `frota_processar_pendentes()` (acima).
 2. **Edge function** `velocidade-rastreador`: publicar a nova versão (só acrescenta a cópia
@@ -317,6 +348,7 @@ PGLITE_PATH=... node scripts/test-rastreamento-atribuicao-sql.mjs
 node scripts/test-rastreamento-fila.mjs
 node scripts/test-rastreamento-atribuicao.mjs
 node scripts/test-rastreamento-beacon.mjs
+node scripts/test-rastreamento-avistamentos.mjs
 
 # Gateway: CRCs, pacotes oficiais de exemplo GT06/Teltonika, TCP ponta a ponta.
 cd services/tracker-gateway && npm test

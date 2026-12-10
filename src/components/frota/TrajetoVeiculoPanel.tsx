@@ -21,8 +21,13 @@ interface Posicao {
   atrasado: boolean;
   processamento: string | null;
   sessao_id: string | null;
+  employee_id: string | null;
   atribuicao: "confirmada" | "nao_confirmada" | "pessoal";
 }
+
+/** Uma cor por motorista (sem cinza: cinza é trecho fora do veículo). */
+const CORES_MOTORISTA = ["#2563eb", "#16a34a", "#9333ea", "#db2777", "#0891b2", "#ca8a04", "#4f46e5", "#be123c"];
+const SEM_MOTORISTA = "__sem__";
 
 interface EventoJornada {
   id: number;
@@ -77,7 +82,7 @@ function distanciaM(a: Posicao, b: Posicao) {
 /**
  * Trajeto do dia de um veículo, da tabela própria de posições (app, rastreador
  * físico ou cópia do Traccar). Trechos coletados sem sinal e enviados depois
- * aparecem tracejados em laranja.
+ * aparecem tracejados; cada motorista tem uma cor.
  */
 export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; placa: string }[] }) {
   const [vehicleId, setVehicleId] = useState<string>("");
@@ -91,7 +96,7 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
       const fim = new Date(inicio.getTime() + 24 * 3600_000);
       const { data, error } = await (supabase as any)
         .from("frota_posicoes")
-        .select("id, origem, latitude, longitude, velocidade_kmh, device_time, recebido_em, atrasado, processamento, sessao_id, atribuicao")
+        .select("id, origem, latitude, longitude, velocidade_kmh, device_time, recebido_em, atrasado, processamento, sessao_id, employee_id, atribuicao")
         .eq("vehicle_id", vehicleId)
         .gte("device_time", inicio.toISOString())
         .lt("device_time", fim.toISOString())
@@ -165,6 +170,43 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
     onError: (e: any) => toast({ title: "Não foi possível resolver", description: e?.message ?? String(e), variant: "destructive" }),
   });
 
+  // Motoristas do dia, na ordem em que aparecem no trajeto: nome, cor e km.
+  const idsMotoristas = useMemo(
+    () => [...new Set(posicoes.map((p) => p.employee_id ?? SEM_MOTORISTA))],
+    [posicoes],
+  );
+  const { data: nomes = {} } = useQuery({
+    queryKey: ["frota_trajeto_motoristas", idsMotoristas.join(",")],
+    enabled: idsMotoristas.some((i) => i !== SEM_MOTORISTA),
+    queryFn: async () => {
+      const { data, error } = await (supabase as any)
+        .from("employees").select("id, nome").in("id", idsMotoristas.filter((i) => i !== SEM_MOTORISTA));
+      if (error) throw error;
+      return Object.fromEntries((data ?? []).map((e: { id: string; nome: string }) => [e.id, e.nome])) as Record<string, string>;
+    },
+  });
+  const motoristas = useMemo(() => {
+    const kmPor = new Map<string, number>();
+    for (let i = 1; i < posicoes.length; i++) {
+      const a = posicoes[i - 1], b = posicoes[i];
+      if (a.atribuicao !== "confirmada" || b.atribuicao !== "confirmada") continue;
+      if ((a.employee_id ?? SEM_MOTORISTA) !== (b.employee_id ?? SEM_MOTORISTA)) continue;
+      const d = distanciaM(a, b);
+      const dt = (Date.parse(b.device_time) - Date.parse(a.device_time)) / 1000;
+      if (dt > 0 && (d / dt) * 3.6 <= 200) {
+        const k = b.employee_id ?? SEM_MOTORISTA;
+        kmPor.set(k, (kmPor.get(k) ?? 0) + d / 1000);
+      }
+    }
+    return idsMotoristas.map((id, i) => ({
+      id,
+      cor: CORES_MOTORISTA[i % CORES_MOTORISTA.length],
+      nome: id === SEM_MOTORISTA ? "Sem motorista identificado (rastreador)" : nomes[id] ?? "Motorista",
+      km: kmPor.get(id) ?? 0,
+    }));
+  }, [posicoes, idsMotoristas, nomes]);
+  const corDe = useMemo(() => new Map(motoristas.map((m) => [m.id, m.cor])), [motoristas]);
+
   const resumo = useMemo(() => {
     if (posicoes.length === 0) return null;
     let metros = 0;
@@ -201,13 +243,15 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
     // mesma marca viram um único traço.
     const xy = (p: Posicao) => pt(p).map((n) => n.toFixed(1)).join(" ");
     // Cinza: celular fora do veículo ou trecho ainda não confirmado.
-    const segmentos: { d: string; atrasado: boolean; cinza: boolean }[] = [];
+    // Cor do motorista do trecho; tracejado = coletado sem sinal.
+    const segmentos: { d: string; atrasado: boolean; cinza: boolean; cor: string }[] = [];
     for (let i = 1; i < posicoes.length; i++) {
       const atrasado = posicoes[i].atrasado;
       const cinza = posicoes[i].atribuicao !== "confirmada";
+      const cor = cinza ? "#9ca3af" : corDe.get(posicoes[i].employee_id ?? SEM_MOTORISTA) ?? "#2563eb";
       const ultimo = segmentos[segmentos.length - 1];
-      if (ultimo && ultimo.atrasado === atrasado && ultimo.cinza === cinza) ultimo.d += ` L${xy(posicoes[i])}`;
-      else segmentos.push({ d: `M${xy(posicoes[i - 1])} L${xy(posicoes[i])}`, atrasado, cinza });
+      if (ultimo && ultimo.atrasado === atrasado && ultimo.cinza === cinza && ultimo.cor === cor) ultimo.d += ` L${xy(posicoes[i])}`;
+      else segmentos.push({ d: `M${xy(posicoes[i - 1])} L${xy(posicoes[i])}`, atrasado, cinza, cor });
     }
     const [x0, y0] = pt(posicoes[0]);
     const [x1, y1] = pt(posicoes[posicoes.length - 1]);
@@ -215,7 +259,7 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
       .filter((e) => e.tipo === "estacionado" && e.latitude != null && e.longitude != null)
       .map((e) => ({ id: e.id, xy: pt({ latitude: e.latitude!, longitude: e.longitude! } as Posicao) }));
     return { segmentos, inicio: [x0, y0], fim: [x1, y1], vagas };
-  }, [posicoes, eventos]);
+  }, [posicoes, eventos, corDe]);
 
   const alertasAbertos = alertas.filter((a) => !a.resolvido_em);
   const ultimo = posicoes[posicoes.length - 1];
@@ -271,7 +315,7 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
               <svg viewBox="0 0 600 320" className="w-full max-w-3xl rounded-lg border bg-muted/30" role="img" aria-label="Trajeto do veículo">
                 {desenho.segmentos.map((s, i) => (
                   <path key={i} d={s.d} fill="none"
-                    stroke={s.cinza ? "#9ca3af" : s.atrasado ? "#ea580c" : "#2563eb"} strokeWidth={s.cinza ? 2 : 2.5}
+                    stroke={s.cor} strokeWidth={s.cinza ? 2 : 2.5}
                     strokeDasharray={s.atrasado ? "6 4" : s.cinza ? "2 3" : undefined} strokeLinejoin="round" strokeLinecap="round" />
                 ))}
                 {desenho.vagas.map((v) => (
@@ -285,9 +329,19 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
               </svg>
             )}
 
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+              <span className="font-medium">Motorista:</span>
+              {motoristas.map((m) => (
+                <span key={m.id} className="flex items-center gap-1.5">
+                  <span className="inline-block h-1 w-5 rounded" style={{ backgroundColor: m.cor }} />
+                  {m.nome} <span className="text-muted-foreground">· {m.km.toFixed(1)} km</span>
+                </span>
+              ))}
+            </div>
+
             <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
-              <span className="flex items-center gap-1"><span className="inline-block w-5 border-t-2 border-blue-600" /> recebido na hora</span>
-              <span className="flex items-center gap-1"><span className="inline-block w-5 border-t-2 border-dashed border-orange-600" /> coletado sem sinal (enviado depois)</span>
+              <span className="flex items-center gap-1"><span className="inline-block w-5 border-t-2 border-slate-600" /> recebido na hora</span>
+              <span className="flex items-center gap-1"><span className="inline-block w-5 border-t-2 border-dashed border-slate-600" /> coletado sem sinal (enviado depois)</span>
               <span className="flex items-center gap-1"><span className="inline-block w-5 border-t-2 border-dotted border-gray-400" /> fora do veículo / sem confirmação</span>
               <span className="flex items-center gap-1"><span className="inline-flex h-3 w-3 items-center justify-center rounded-sm bg-blue-900 text-[8px] font-bold text-white">P</span> estacionado</span>
               <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-green-600" /> início</span>

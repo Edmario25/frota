@@ -19,6 +19,13 @@ import {
   type Acao, type ConfigAtribuicao, type ContextoAtribuicao, type EstadoAtribuicao, type MotivoEncerramento,
 } from "./atribuicao";
 import { ScannerBeacon, type BeaconCadastrado, type StatusBeacon } from "./beacon";
+import { ControleAvistamento, FilaAvistamentos } from "./avistamentos";
+
+/** Por que a jornada terminou sem o motorista tocar em Encerrar. */
+export type MotivoFim = MotivoEncerramento | "substituida";
+
+export type Checkin = "atribuido" | "qr" | "beacon";
+export interface BeaconFrota extends BeaconCadastrado { vehicle_id: string; placa: string | null }
 
 /** Parâmetros da frota + veículo + beacon (RPC frota_app_config_rastreamento). */
 export interface ConfigRastreamento {
@@ -50,7 +57,9 @@ export interface EstadoJornada {
   pergunta: { placa: string | null; desde: number } | null;
   avisoEncerramento: { motivo: MotivoEncerramento; em: number } | null;
   /** Jornada anterior encerrada sozinha (para avisar ao abrir o app). */
-  encerradaAutomaticamente: MotivoEncerramento | null;
+  encerradaAutomaticamente: MotivoFim | null;
+  /** Sem jornada: beacon de um veículo por perto ("Iniciar jornada neste veículo?"). */
+  sugestaoVeiculo: { vehicle_id: string; placa: string | null } | null;
   beacon: StatusBeacon | "sem_beacon";
   beaconErro: string | null;
   beaconVistoEm: number | null;
@@ -76,6 +85,7 @@ let estado: EstadoJornada = {
   pergunta: null,
   avisoEncerramento: null,
   encerradaAutomaticamente: null,
+  sugestaoVeiculo: null,
   beacon: "sem_beacon",
   beaconErro: null,
   beaconVistoEm: null,
@@ -107,13 +117,18 @@ const enviar: EnviarLote = async (sessao, pontos, eventos = []) => {
     if (error.code === "42501") throw new ErroDefinitivo(error.message);
     throw new Error(error.message || "Falha ao enviar posições");
   }
-  return {
+  const resposta = {
     aceitos: data?.aceitos ?? [],
     duplicados: data?.duplicados ?? [],
     descartados: data?.descartados ?? [],
     eventosAceitos: data?.eventos_aceitos ?? [],
     eventosDescartados: data?.eventos_descartados ?? [],
   };
+  // Outro motorista abriu jornada neste veículo depois desta: encerra aqui também.
+  if (data?.sessao_substituida && estado.ativa?.id === sessao.id && !sessao.encerrada_em) {
+    setTimeout(() => { void encerrarJornada("substituida"); }, 0);
+  }
+  return resposta;
 };
 
 // ─── Parâmetros (guardados para funcionar offline) ───────────────────────────
@@ -463,7 +478,7 @@ export async function prepararRastreamento(userId: string) {
   atualizar({ carregado: true, ativa: ativa && !ativa.encerrada_em ? ativa : null });
   await contarPendentes();
 
-  const motivoAuto = localStorage.getItem(`rastreamento_encerrada_auto:${userId}`) as MotivoEncerramento | null;
+  const motivoAuto = localStorage.getItem(`rastreamento_encerrada_auto:${userId}`) as MotivoFim | null;
   if (motivoAuto) atualizar({ encerradaAutomaticamente: motivoAuto });
 
   if (estado.ativa) {
@@ -475,10 +490,11 @@ export async function prepararRastreamento(userId: string) {
     });
   } else {
     void buscarConfigRastreamento(null);
+    void ligarDetectorFrota();
   }
 
   if (!relogio) {
-    relogio = setInterval(() => { void sincronizarAgora(); }, INTERVALO_SYNC_MS);
+    relogio = setInterval(() => { void sincronizarAgora(); void enviarAvistamentos(); }, INTERVALO_SYNC_MS);
     window.addEventListener("online", aoVoltarRede);
   }
   void sincronizarAgora();
@@ -486,6 +502,7 @@ export async function prepararRastreamento(userId: string) {
 
 /** Logout: para a coleta deste usuário (os pontos ficam na fila). */
 export async function liberarRastreamento() {
+  await desligarDetectorFrota();
   await pararColeta();
   if (relogioTick) { clearInterval(relogioTick); relogioTick = null; }
   await scanner?.parar();
@@ -504,7 +521,7 @@ export async function liberarRastreamento() {
  */
 export async function iniciarJornada(
   veiculo: { id: string; placa?: string | null },
-  opcoes: { checkin?: "atribuido" | "qr"; config?: ConfigRastreamento | null } = {},
+  opcoes: { checkin?: Checkin; config?: ConfigRastreamento | null } = {},
 ) {
   if (!usuarioAtual) throw new Error("Entre no app antes de iniciar a jornada.");
   if (estado.ativa) return estado.ativa;
@@ -532,6 +549,7 @@ export async function iniciarJornada(
   };
 
   ultimaGuardada = null;
+  await desligarDetectorFrota();
   localStorage.removeItem(`rastreamento_encerrada_auto:${usuarioAtual}`);
   atualizar({ encerradaAutomaticamente: null, avisoEncerramento: null });
   // Jornada e contexto da atribuição existem antes do primeiro ponto.
@@ -545,6 +563,7 @@ export async function iniciarJornada(
     await armazem.removerPontosDaSessao(sessao.id).catch(() => 0);
     await armazem.removerSessao(sessao.id).catch(() => {});
     atualizar({ ativa: null, erroGps: e?.message ?? String(e) });
+    void ligarDetectorFrota();
     throw e;
   }
   localStorage.setItem(chaveAtiva(usuarioAtual), sessao.id);
@@ -554,7 +573,7 @@ export async function iniciarJornada(
 }
 
 /** Encerra a jornada. Com `motivo`, foi o app que encerrou sozinho (parado, fim do turno). */
-export async function encerrarJornada(motivo?: MotivoEncerramento) {
+export async function encerrarJornada(motivo?: MotivoFim) {
   const ativa = estado.ativa;
   if (!ativa) return;
   await pararColeta();
@@ -574,9 +593,122 @@ export async function encerrarJornada(motivo?: MotivoEncerramento) {
   atualizar({ ativa: null, encerradaAutomaticamente: motivo ?? null });
   if (motivo) {
     void notificar(ID_NOTIF_AVISO, "Jornada encerrada automaticamente",
-      motivo === "fim_turno" ? "Fim do turno com o veículo parado." : "Veículo parado por muito tempo.");
+      motivo === "fim_turno" ? "Fim do turno com o veículo parado."
+        : motivo === "substituida" ? `Outro motorista iniciou jornada no veículo ${ativa.placa ?? ""}. O seu trajeto parou de contar para ele.`
+          : "Veículo parado por muito tempo.");
   }
   void sincronizarAgora(true);
+  void ligarDetectorFrota();
+}
+
+// ─── Sem jornada: beacons da frota por perto ─────────────────────────────────
+
+const filaAvistamentos = new FilaAvistamentos(
+  typeof localStorage !== "undefined" ? localStorage : { getItem: () => null, setItem: () => {} },
+);
+const controleAvistamento = new ControleAvistamento();
+let detectorFrota: ScannerBeacon | null = null;
+let relogioSugestao: ReturnType<typeof setInterval> | null = null;
+const CHAVE_BEACONS_FROTA = "rastreamento_beacons_frota";
+
+async function beaconsDaFrota(): Promise<BeaconFrota[]> {
+  try {
+    const { data, error } = await (supabase as any).rpc("frota_app_beacons_frota");
+    if (!error && Array.isArray(data)) {
+      localStorage.setItem(CHAVE_BEACONS_FROTA, JSON.stringify(data));
+      return data as BeaconFrota[];
+    }
+  } catch { /* offline: usa a lista guardada */ }
+  try { return JSON.parse(localStorage.getItem(CHAVE_BEACONS_FROTA) ?? "[]"); } catch { return []; }
+}
+
+/** Velocidade e posição agora (uma leitura), para saber se o veículo está andando. */
+function posicaoAgora(): Promise<{ lat: number; lon: number; kmh: number | null } | null> {
+  if (typeof navigator === "undefined" || !navigator.geolocation) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    navigator.geolocation.getCurrentPosition(
+      (p) => resolve({
+        lat: p.coords.latitude,
+        lon: p.coords.longitude,
+        kmh: p.coords.speed != null && p.coords.speed >= 0 ? Math.round(p.coords.speed * 36) / 10 : null,
+      }),
+      () => resolve(null),
+      { enableHighAccuracy: true, maximumAge: 15_000, timeout: 15_000 },
+    );
+  });
+}
+
+function atualizarSugestao(beacons: BeaconFrota[]) {
+  const v = estado.ativa ? null : controleAvistamento.sugestao(Date.now());
+  const b = v ? beacons.find((x) => x.vehicle_id === v) : null;
+  const atual = estado.sugestaoVeiculo;
+  if ((b?.vehicle_id ?? null) === (atual?.vehicle_id ?? null)) return;
+  atualizar({ sugestaoVeiculo: b ? { vehicle_id: b.vehicle_id, placa: b.placa } : null });
+}
+
+/** Sem jornada aberta: procura os beacons da frota (app aberto). */
+async function ligarDetectorFrota() {
+  if (detectorFrota || estado.ativa || !usuarioAtual) return;
+  const beacons = await beaconsDaFrota();
+  if (beacons.length === 0 || estado.ativa || detectorFrota) return;
+  const det = new ScannerBeacon(beacons, (ms, rssi, b) => {
+    const veic = (b as BeaconFrota).vehicle_id;
+    if (controleAvistamento.visto(veic, ms).registrar) {
+      void posicaoAgora().then((pos) => {
+        filaAvistamentos.adicionar({
+          uid: crypto.randomUUID(), vehicle_id: veic, t: new Date(ms).toISOString(), ms,
+          lat: pos ? Math.round(pos.lat * 1e7) / 1e7 : null,
+          lon: pos ? Math.round(pos.lon * 1e7) / 1e7 : null,
+          kmh: pos?.kmh ?? null, rssi,
+        });
+        void enviarAvistamentos();
+      });
+    }
+    atualizarSugestao(beacons);
+  });
+  detectorFrota = det;
+  if (!(await det.iniciar())) { detectorFrota = null; return; }
+  relogioSugestao = setInterval(() => atualizarSugestao(beacons), 30_000);
+}
+
+async function desligarDetectorFrota() {
+  if (relogioSugestao) { clearInterval(relogioSugestao); relogioSugestao = null; }
+  const det = detectorFrota;
+  detectorFrota = null;
+  await det?.parar();
+  controleAvistamento.limpar();
+  atualizar({ sugestaoVeiculo: null });
+}
+
+let enviandoAvistamentos = false;
+async function enviarAvistamentos() {
+  if (enviandoAvistamentos || (typeof navigator !== "undefined" && navigator.onLine === false)) return;
+  const lote = filaAvistamentos.pendentes(200);
+  if (lote.length === 0) return;
+  enviandoAvistamentos = true;
+  try {
+    const { data, error } = await (supabase as any).rpc("frota_app_registrar_avistamentos", {
+      p_avistamentos: lote.map(({ ms: _ms, ...a }) => a),
+    });
+    if (!error) {
+      filaAvistamentos.remover([
+        ...(data?.aceitos ?? []),
+        ...((data?.descartados ?? []) as { uid: string }[]).map((d) => d.uid),
+      ]);
+    } else if (error.code === "42501") {
+      filaAvistamentos.remover(lote.map((a) => a.uid));   // sem acesso ao app: não adianta insistir
+    }
+  } catch { /* sem rede: tenta no próximo ciclo */ } finally {
+    enviandoAvistamentos = false;
+  }
+}
+
+/** "Agora não" na sugestão de jornada. */
+export function dispensarSugestao() {
+  const s = estado.sugestaoVeiculo;
+  if (!s) return;
+  controleAvistamento.adiar(s.vehicle_id, Date.now());
+  atualizar({ sugestaoVeiculo: null });
 }
 
 /** Fecha o aviso de "jornada encerrada sozinha" mostrado ao abrir o app. */

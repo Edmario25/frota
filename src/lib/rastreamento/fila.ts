@@ -50,7 +50,7 @@ export interface SessaoFila {
   /** O servidor já conhece a jornada (vínculo conferido). */
   confirmada?: boolean;
   /** Como o motorista se vinculou ao veículo: veículo atribuído ou QR lido. */
-  checkin?: "atribuido" | "qr";
+  checkin?: "atribuido" | "qr" | "beacon";
   /** Encerrada sozinha: "parado", "fim_turno". */
   encerramento_motivo?: string | null;
 }
@@ -95,7 +95,7 @@ export interface SessaoPayload {
   iniciada_em: string;
   encerrada_em: string | null;
   dispositivo?: Record<string, unknown>;
-  checkin?: "atribuido" | "qr";
+  checkin?: "atribuido" | "qr" | "beacon";
   encerramento_motivo?: string | null;
 }
 
