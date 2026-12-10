@@ -91,6 +91,20 @@ function paraAmostra(posicao: any) {
   };
 }
 
+// ─── Cópia para a tabela própria de posições (Fase 3 — transição) ───────────
+// Desligue o Traccar só depois de validar o gateway próprio em campo; até lá
+// esta cópia deixa o trajeto de todos os veículos na mesma tabela.
+
+async function copiarParaPosicoesProprias(db: ReturnType<typeof admin>, deviceId: number, amostras: unknown[]) {
+  if (!amostras.length) return null;
+  const { data, error } = await db.rpc("frota_legado_registrar_posicoes", {
+    p_device_id: deviceId,
+    p_amostras: amostras,
+  });
+  // Migration da plataforma própria ainda não aplicada: segue sem a cópia.
+  return error ? { erro: error.message } : data;
+}
+
 // ─── Medição: km e horas percorridos na janela ───────────────────────────────
 // O Traccar acumula distância (metros) e horas de motor (ms) por dispositivo.
 // Interessa o quanto andou DENTRO da janela já processada — a diferença entre a
@@ -168,6 +182,11 @@ async function varredura(minutos: number) {
 
       if (erroRpc) throw new Error(erroRpc.message);
 
+      // Transição para a plataforma própria: a mesma janela vai também para
+      // frota_posicoes (origem 'traccar_legado'), só como registro de trajeto.
+      // Falha aqui não pode afetar velocidade nem km, que seguem pelo Traccar.
+      const legado = await copiarParaPosicoesProprias(db, v.traccar_device_id, amostras);
+
       // Mesma varredura alimenta o gatilho do plano de manutenção: sem isso, km
       // e horímetro só mudam quando alguém digita.
       const medicao = medicaoDaJanela(posicoes);
@@ -183,7 +202,7 @@ async function varredura(minutos: number) {
         medicaoAplicada = erroMed ? { erro: erroMed.message } : med;
       }
 
-      resultado.push({ placa: v.placa, ...resposta, medicao: medicaoAplicada });
+      resultado.push({ placa: v.placa, ...resposta, medicao: medicaoAplicada, legado });
     } catch (e: any) {
       // Um veículo com problema não pode derrubar a varredura dos outros.
       resultado.push({ placa: v.placa, erro: e.message });
@@ -219,7 +238,9 @@ async function webhook(body: any) {
 
   if (error) throw new Error(error.message);
 
-  return { modo: "webhook", evento: body.event?.type ?? null, resultado: data };
+  const legado = await copiarParaPosicoesProprias(admin(), deviceId, [paraAmostra(posicao)]);
+
+  return { modo: "webhook", evento: body.event?.type ?? null, resultado: data, legado };
 }
 
 // ─── Entrada ─────────────────────────────────────────────────────────────────
