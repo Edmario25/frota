@@ -171,5 +171,78 @@ assert.deepEqual(r.eventos_descartados.map((e) => e.uid), ['e42'])
 assert.equal((await one(`SELECT count(*)::int n FROM frota_rastreamento_alertas WHERE tipo = 'beacon_sem_sinal'`)).n, 1)
 console.log('OK 6: beacon (cadastro, config no app, ausência e alerta de sem sinal)')
 
+// ── 7. Veículo emprestado: B pega o veículo de A, jornadas concorrentes ─────
+await q('UPDATE fleet_config SET rastreamento_exigir_qr = false')
+const VEMP = id(133)
+await q(`INSERT INTO vehicles(id, placa, responsavel_id, quilometragem_atual) VALUES ('${VEMP}', 'EMP7E77', '${MOTORISTA}', 3000)`)
+const SA = id(170), SB = id(171), SA2 = id(172)
+const tA = agora - 3 * 3600_000, tB = tA + 1800_000
+// A (responsável) abre a jornada pelo atalho e dirige.
+r = await comoUsuario(U_MOT, () => enviar({ id: SA, vehicle_id: VEMP, iniciada_em: iso(tA) },
+  trecho(6, { lat0: -8.5, lon: -41, t0: tA + 60_000, atribuicao: 'confirmada' })))
+assert.equal(r.sessao_substituida, false)
+// B sem o veículo atribuído: o atalho é recusado; com CNH vencida, nem o QR vale.
+await assert.rejects(comoUsuario(U_OUTRO, () => enviar({ id: SB, vehicle_id: VEMP, iniciada_em: iso(tB) }, [])), /não está vinculado/)
+await q(`UPDATE employees SET cnh_vencimento = current_date - 1 WHERE id = '${OUTRO}'`)
+await assert.rejects(comoUsuario(U_OUTRO, () => enviar({ id: SB, vehicle_id: VEMP, iniciada_em: iso(tB), checkin: 'qr' }, [])), /CNH venceu/)
+await q(`UPDATE employees SET cnh_vencimento = current_date + 300 WHERE id = '${OUTRO}'`)
+// B lê o QR (A esqueceu a jornada aberta): a de A encerra no início da de B, com alerta.
+const kmEmp0 = await km(VEMP)
+r = await comoUsuario(U_OUTRO, () => enviar({ id: SB, vehicle_id: VEMP, iniciada_em: iso(tB), checkin: 'qr' },
+  trecho(11, { lat0: -8.5 + 5 * 0.001, lon: -41, t0: tB + 60_000, atribuicao: 'confirmada', kmh: 40 })))
+assert.equal(r.aceitos.length, 11)
+const sa = await one(`SELECT encerrada_em, encerramento_motivo FROM frota_rastreamento_sessoes WHERE id = $1`, [SA])
+assert.equal(sa.encerramento_motivo, 'substituida')
+assert.equal(new Date(sa.encerrada_em).getTime(), tB)
+const alSub = await q(`SELECT employee_id, mensagem FROM frota_rastreamento_alertas WHERE tipo = 'jornada_substituida' AND vehicle_id = $1`, [VEMP])
+assert.equal(alSub.length, 1)
+assert.equal(alSub[0].employee_id, MOTORISTA)
+assert.match(alSub[0].mensagem, /EMP7E77: Outro iniciou jornada/)
+// Pontos de B: condutor B, contam KM.
+const condutor = await q(`SELECT DISTINCT employee_id FROM frota_posicoes WHERE sessao_id = $1`, [SB])
+assert.deepEqual(condutor.map((c) => c.employee_id), [OUTRO])
+assert.equal(await km(VEMP), kmEmp0 + 1, 'km do trecho de B soma no veículo')
+// O celular de A continua mandando (offline) depois da troca: grava, mas fora do veículo, e o app é avisado.
+r = await comoUsuario(U_MOT, () => enviar({ id: SA, vehicle_id: VEMP, iniciada_em: iso(tA) },
+  trecho(5, { lat0: -8.0, lon: -41, t0: tB + 120_000, atribuicao: 'confirmada' })))
+assert.equal(r.sessao_substituida, true, 'app de A encerra a jornada')
+assert.equal((await one(`SELECT count(*)::int n FROM frota_posicoes WHERE sessao_id = $1 AND atribuicao = 'pessoal'`, [SA])).n, 5)
+assert.equal(await km(VEMP), kmEmp0 + 1, 'celular de A longe não soma km no veículo')
+// Jornada de A que chega atrasada (começou antes de B): encerra no início da de B.
+r = await comoUsuario(U_MOT, () => enviar({ id: SA2, vehicle_id: VEMP, iniciada_em: iso(tB - 600_000) }, []))
+const sa2 = await one(`SELECT encerrada_em, encerramento_motivo FROM frota_rastreamento_sessoes WHERE id = $1`, [SA2])
+assert.equal(sa2.encerramento_motivo, 'substituida')
+assert.equal(new Date(sa2.encerrada_em).getTime(), tB)
+assert.equal(r.sessao_substituida, true)
+console.log('OK 7: empréstimo — QR de outro veículo (CNH vencida barra), mais nova encerra a anterior com alerta, B é o condutor')
+
+// ── 8. Beacon visto com o veículo andando sem jornada ────────────────────────
+const VSEM = id(134)
+await q(`INSERT INTO vehicles(id, placa, responsavel_id) VALUES ('${VSEM}', 'SEM8S88', NULL)`)
+const avistar = (uid, itens) => comoUsuario(uid, () => one(`SELECT frota_app_registrar_avistamentos($1::jsonb) r`, [JSON.stringify(itens)])).then((x) => x.r)
+const tv = agora - 600_000
+r = await avistar(U_OUTRO, [
+  { uid: 'av1', vehicle_id: VSEM, t: iso(tv), lat: -9, lon: -40, kmh: 3 },           // parado: só registra
+  { uid: 'av2', vehicle_id: VSEM, t: iso(tv + 60_000), lat: -9, lon: -40, kmh: 42 },  // andando: alerta
+  { uid: 'av3', vehicle_id: VSEM, t: iso(tv + 120_000), kmh: 45 },                     // mesmo período: sem 2º alerta
+  { uid: 'av4', vehicle_id: 'nao-uuid', t: iso(tv) },
+  { uid: 'av5', vehicle_id: VEMP, t: iso(tB + 300_000), kmh: 40 },                     // veículo com jornada (B): normal
+])
+assert.equal(r.alertas, 1)
+assert.deepEqual(r.descartados.map((d) => d.uid), ['av4'])
+const alSem = await q(`SELECT vehicle_id, employee_id, mensagem FROM frota_rastreamento_alertas WHERE tipo = 'em_uso_sem_jornada'`)
+assert.equal(alSem.length, 1)
+assert.equal(alSem[0].vehicle_id, VSEM)
+assert.match(alSem[0].mensagem, /SEM8S88 andando a 42 km\/h sem jornada/)
+r = await avistar(U_OUTRO, [{ uid: 'av2', vehicle_id: VSEM, t: iso(tv + 60_000), kmh: 42 }])
+assert.deepEqual(r.aceitos, ['av2'])
+assert.equal(r.alertas, 0, 'reenvio não duplica')
+// Lista de beacons para o app (todos os veículos com beacon ativo).
+const lista = await comoUsuario(U_OUTRO, () => one(`SELECT frota_app_beacons_frota() r`)).then((x) => x.r)
+assert.deepEqual(lista.map((b) => b.placa), ['AAA1A11'])
+assert.equal(lista[0].uuid, 'fda50693-a4e2-4fb1-afcf-c6eb07647825')
+await assert.rejects(comoUsuario(U_OUTRO, () => q(`INSERT INTO frota_beacon_avistamentos(avistamento_uid, vehicle_id, visto_em) VALUES ('x', '${VSEM}', now())`)), /permission denied|row-level/)
+console.log('OK 8: beacon de veículo andando sem jornada → 1 alerta (dedupe, parado não alerta); lista de beacons')
+
 await db.close()
 console.log('TODOS OS TESTES DE ATRIBUIÇÃO PASSARAM')

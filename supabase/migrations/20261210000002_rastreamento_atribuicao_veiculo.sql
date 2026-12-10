@@ -74,7 +74,7 @@ ALTER TABLE public.frota_rastreamento_sessoes
 
 DO $$ BEGIN
   ALTER TABLE public.frota_rastreamento_sessoes ADD CONSTRAINT frota_sessoes_checkin_check
-    CHECK (checkin_metodo IN ('atribuido', 'qr'));
+    CHECK (checkin_metodo IN ('atribuido', 'qr', 'beacon'));
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
@@ -129,7 +129,8 @@ CREATE INDEX IF NOT EXISTS idx_frota_eventos_sessao  ON public.frota_rastreament
 
 CREATE TABLE IF NOT EXISTS public.frota_rastreamento_alertas (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  tipo          text NOT NULL CHECK (tipo IN ('sem_resposta', 'carona_presumida', 'beacon_sem_sinal')),
+  tipo          text NOT NULL CHECK (tipo IN ('sem_resposta', 'carona_presumida', 'beacon_sem_sinal',
+                                              'jornada_substituida', 'em_uso_sem_jornada')),
   vehicle_id    uuid NOT NULL REFERENCES public.vehicles(id) ON DELETE CASCADE,
   employee_id   uuid REFERENCES public.employees(id) ON DELETE SET NULL,
   sessao_id     uuid REFERENCES public.frota_rastreamento_sessoes(id) ON DELETE CASCADE,
@@ -415,6 +416,8 @@ DECLARE
   v_mudou      integer := 0;
   v_placa      text;
   v_proc       jsonb;
+  v_cnh        date;
+  v_fim_motivo text;
 BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'Sessão expirada: entre novamente no app.' USING ERRCODE = '28000';
@@ -452,8 +455,16 @@ BEGIN
   IF NOT FOUND THEN
     SELECT COALESCE(rastreamento_exigir_qr, false) INTO v_exigir_qr FROM public.fleet_config WHERE id = 1;
 
-    IF v_checkin = 'qr' THEN
-      -- QR lido no veículo: vale para qualquer veículo da frota (carro de pool).
+    -- CNH vencida não inicia jornada (sem data cadastrada, não bloqueia).
+    SELECT e.cnh_vencimento INTO v_cnh FROM public.employees e WHERE e.id = v_emp;
+    IF v_cnh IS NOT NULL AND v_cnh < current_date THEN
+      RAISE EXCEPTION 'Sua CNH venceu em %. Procure o gestor da frota para atualizar.', to_char(v_cnh, 'DD/MM/YYYY')
+        USING ERRCODE = '42501';
+    END IF;
+
+    IF v_checkin IN ('qr', 'beacon') THEN
+      -- QR lido no veículo ou beacon do veículo ao alcance: vale para qualquer
+      -- veículo da frota (carro de pool, empréstimo entre colaboradores).
       IF NOT EXISTS (SELECT 1 FROM public.vehicles v WHERE v.id = v_vehicle) THEN
         RAISE EXCEPTION 'Veículo do QR não encontrado.' USING ERRCODE = '42501';
       END IF;
@@ -645,9 +656,13 @@ BEGIN
     v_proc := public.frota_processar_posicoes(v_sessao.vehicle_id);
   END IF;
 
+  -- Outro motorista abriu jornada neste veículo depois desta: o app encerra a sua.
+  SELECT encerramento_motivo INTO v_fim_motivo FROM public.frota_rastreamento_sessoes WHERE id = v_sessao.id;
+
   RETURN jsonb_build_object(
     'ok', true,
     'sessao_id', v_sessao.id,
+    'sessao_substituida', COALESCE(v_fim_motivo = 'substituida', false),
     'aceitos', to_jsonb(v_aceitos),
     'duplicados', to_jsonb(v_dup),
     'descartados', v_desc,
