@@ -35,6 +35,9 @@ No Supabase Studio da VPS → **SQL Editor** → cole o conteúdo de `01-pre-che
 
 - Todas as linhas `ok` → siga.
 - Linha 11 (`pg_cron`) com `atenção` → pode seguir; depois do passo c rode o `04-agendamentos.sql`.
+- Linha `coluna employee_dados_rh.cnh_vencimento` com `atenção` → pode seguir (só não bloqueia CNH vencida).
+- As linhas 6 e 7 mostram **uma coluna por linha**; um `PARE` ali diz exatamente qual coluna falta.
+- Linha 2 com "sem tabela de histórico" é normal se as migrations sempre foram pelo SQL Editor.
 - Qualquer `PARE` → não siga; mande o resultado.
 
 ## c) Aplicar

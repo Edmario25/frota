@@ -45,10 +45,17 @@ BEGIN
     'public.sms_zona_do_ponto(uuid,double precision,double precision,timestamptz)'] LOOP
     IF to_regprocedure(v_obj) IS NULL THEN v_falta := v_falta || v_obj; END IF;
   END LOOP;
-  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
-                 WHERE table_schema = 'public' AND table_name = 'employees' AND column_name = 'acesso_app_motorista') THEN
-    v_falta := v_falta || 'employees.acesso_app_motorista'::text;
-  END IF;
+  FOREACH v_obj IN ARRAY ARRAY[
+    'employees.nome', 'employees.user_id', 'employees.acesso_app_motorista', 'vehicles.placa', 'vehicles.responsavel_id',
+    'vehicle_fuel_logs.km_no_abastecimento', 'vehicle_fuel_logs.data_abastecimento', 'vehicle_fuel_logs.created_at',
+    'inspection_checklists.km_atual', 'inspection_checklists.data_inspecao',
+    'heavy_vehicle_inspections.km_atual', 'heavy_vehicle_inspections.data_inspecao',
+    'maintenance_records.quilometragem', 'maintenance_records.data_realizada'] LOOP
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
+                   AND table_name = split_part(v_obj, '.', 1) AND column_name = split_part(v_obj, '.', 2)) THEN
+      v_falta := v_falta || v_obj;
+    END IF;
+  END LOOP;
   IF array_length(v_falta, 1) > 0 THEN
     RAISE EXCEPTION 'Faltam pré-requisitos no banco: %. Nada foi aplicado.', array_to_string(v_falta, ', ');
   END IF;

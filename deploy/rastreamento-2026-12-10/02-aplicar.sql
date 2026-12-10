@@ -29,10 +29,17 @@ BEGIN
     'public.sms_zona_do_ponto(uuid,double precision,double precision,timestamptz)'] LOOP
     IF to_regprocedure(v_obj) IS NULL THEN v_falta := v_falta || v_obj; END IF;
   END LOOP;
-  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
-                 WHERE table_schema = 'public' AND table_name = 'employees' AND column_name = 'acesso_app_motorista') THEN
-    v_falta := v_falta || 'employees.acesso_app_motorista'::text;
-  END IF;
+  FOREACH v_obj IN ARRAY ARRAY[
+    'employees.nome', 'employees.user_id', 'employees.acesso_app_motorista', 'vehicles.placa', 'vehicles.responsavel_id',
+    'vehicle_fuel_logs.km_no_abastecimento', 'vehicle_fuel_logs.data_abastecimento', 'vehicle_fuel_logs.created_at',
+    'inspection_checklists.km_atual', 'inspection_checklists.data_inspecao',
+    'heavy_vehicle_inspections.km_atual', 'heavy_vehicle_inspections.data_inspecao',
+    'maintenance_records.quilometragem', 'maintenance_records.data_realizada'] LOOP
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
+                   AND table_name = split_part(v_obj, '.', 1) AND column_name = split_part(v_obj, '.', 2)) THEN
+      v_falta := v_falta || v_obj;
+    END IF;
+  END LOOP;
   IF array_length(v_falta, 1) > 0 THEN
     RAISE EXCEPTION 'Faltam pré-requisitos no banco: %. Nada foi aplicado.', array_to_string(v_falta, ', ');
   END IF;
@@ -1468,7 +1475,11 @@ BEGIN
     SELECT COALESCE(rastreamento_exigir_qr, false) INTO v_exigir_qr FROM public.fleet_config WHERE id = 1;
 
     -- CNH vencida não inicia jornada (sem data cadastrada, não bloqueia).
-    SELECT e.cnh_vencimento INTO v_cnh FROM public.employees e WHERE e.id = v_emp;
+    -- (vencimento da CNH fica no cadastro de RH, employee_dados_rh; sem a tabela, não bloqueia)
+    IF to_regclass('public.employee_dados_rh') IS NOT NULL THEN
+      EXECUTE 'SELECT max(r.cnh_vencimento) FROM public.employee_dados_rh r WHERE r.employee_id = $1'
+        INTO v_cnh USING v_emp;
+    END IF;
     IF v_cnh IS NOT NULL AND v_cnh < current_date THEN
       RAISE EXCEPTION 'Sua CNH venceu em %. Procure o gestor da frota para atualizar.', to_char(v_cnh, 'DD/MM/YYYY')
         USING ERRCODE = '42501';

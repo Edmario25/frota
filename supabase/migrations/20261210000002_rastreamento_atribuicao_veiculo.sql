@@ -477,7 +477,11 @@ BEGIN
     SELECT COALESCE(rastreamento_exigir_qr, false) INTO v_exigir_qr FROM public.fleet_config WHERE id = 1;
 
     -- CNH vencida não inicia jornada (sem data cadastrada, não bloqueia).
-    SELECT e.cnh_vencimento INTO v_cnh FROM public.employees e WHERE e.id = v_emp;
+    -- (vencimento da CNH fica no cadastro de RH, employee_dados_rh; sem a tabela, não bloqueia)
+    IF to_regclass('public.employee_dados_rh') IS NOT NULL THEN
+      EXECUTE 'SELECT max(r.cnh_vencimento) FROM public.employee_dados_rh r WHERE r.employee_id = $1'
+        INTO v_cnh USING v_emp;
+    END IF;
     IF v_cnh IS NOT NULL AND v_cnh < current_date THEN
       RAISE EXCEPTION 'Sua CNH venceu em %. Procure o gestor da frota para atualizar.', to_char(v_cnh, 'DD/MM/YYYY')
         USING ERRCODE = '42501';

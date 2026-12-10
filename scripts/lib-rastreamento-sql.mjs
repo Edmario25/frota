@@ -23,7 +23,8 @@ export async function prepararBanco({ atribuicao = false, base = false } = {}) {
   GRANT EXECUTE ON FUNCTION auth.uid() TO authenticated, service_role;
 
   CREATE TABLE obras(id uuid PRIMARY KEY, nome text);
-  CREATE TABLE employees(id uuid PRIMARY KEY, nome text, user_id uuid, acesso_app_motorista boolean DEFAULT false, cnh_vencimento date);
+  CREATE TABLE employees(id uuid PRIMARY KEY, nome text, user_id uuid, acesso_app_motorista boolean DEFAULT false);
+  CREATE TABLE employee_dados_rh(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), employee_id uuid NOT NULL REFERENCES employees(id), cnh_vencimento date);
   CREATE TABLE vehicles(id uuid PRIMARY KEY, placa text, responsavel_id uuid, quilometragem_atual integer DEFAULT 0,
     horimetro_atual numeric(10,1) DEFAULT 0, traccar_device_id integer, updated_at timestamptz);
   CREATE TABLE fleet_config(id integer PRIMARY KEY DEFAULT 1, updated_at timestamptz);

@@ -183,9 +183,9 @@ r = await comoUsuario(U_MOT, () => enviar({ id: SA, vehicle_id: VEMP, iniciada_e
 assert.equal(r.sessao_substituida, false)
 // B sem o veículo atribuído: o atalho é recusado; com CNH vencida, nem o QR vale.
 await assert.rejects(comoUsuario(U_OUTRO, () => enviar({ id: SB, vehicle_id: VEMP, iniciada_em: iso(tB) }, [])), /não está vinculado/)
-await q(`UPDATE employees SET cnh_vencimento = current_date - 1 WHERE id = '${OUTRO}'`)
+await q(`INSERT INTO employee_dados_rh(employee_id, cnh_vencimento) VALUES ('${OUTRO}', current_date - 1)`)
 await assert.rejects(comoUsuario(U_OUTRO, () => enviar({ id: SB, vehicle_id: VEMP, iniciada_em: iso(tB), checkin: 'qr' }, [])), /CNH venceu/)
-await q(`UPDATE employees SET cnh_vencimento = current_date + 300 WHERE id = '${OUTRO}'`)
+await q(`UPDATE employee_dados_rh SET cnh_vencimento = current_date + 300 WHERE employee_id = '${OUTRO}'`)
 // B lê o QR (A esqueceu a jornada aberta): a de A encerra no início da de B, com alerta.
 const kmEmp0 = await km(VEMP)
 r = await comoUsuario(U_OUTRO, () => enviar({ id: SB, vehicle_id: VEMP, iniciada_em: iso(tB), checkin: 'qr' },

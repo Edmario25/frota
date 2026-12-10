@@ -17,7 +17,10 @@ const situacoes = (linhas) => Object.fromEntries(linhas.map((l) => [l.ordem, l.s
 
   let pre = await q(await arq('01-pre-checagem.sql'))
   let s = situacoes(pre)
-  for (const n of [1, 3, 4, 5, 6, 7, 8, 10]) assert.equal(s[n], 'ok', `pré-checagem ${n}: ${pre.find((l) => l.ordem === n)?.detalhe}`)
+  for (const l of pre.filter((l) => [1, 3, 4, 5, 6, 7, 8, 10].includes(l.ordem))) {
+    assert.equal(l.situacao, 'ok', `pré-checagem ${l.ordem} ${l.item}: ${l.detalhe}`)
+  }
+  assert.equal(pre.filter((l) => l.ordem === 6 || l.ordem === 7).length, 15, 'uma linha por coluna')
   assert.equal(pre.find((l) => l.ordem === 2).detalhe, '20261106000002')
   assert.equal(s[9], 'PARE', 'PGlite não tem Storage')      // no Supabase real fica ok
   assert.equal(s[11], 'atenção', 'PGlite não tem pg_cron')
@@ -63,6 +66,21 @@ const situacoes = (linhas) => Object.fromEntries(linhas.map((l) => [l.ordem, l.s
   await q(`SELECT frota_processar_pendentes()`)
   await db.close()
   console.log('OK 1: pré-checagem, aplicar (2x, histórico registrado), verificação e agendamentos de ponta a ponta')
+}
+
+// ── 1b. Coluna faltando aparece na própria linha; CNH só avisa ──────────────
+{
+  const { db, q } = await prepararBanco({ base: true })
+  await db.exec(`ALTER TABLE employees DROP COLUMN acesso_app_motorista; DROP TABLE employee_dados_rh;`)
+  const pre = await q(await arq('01-pre-checagem.sql'))
+  const linha = (item) => pre.find((l) => l.item === item)
+  assert.equal(linha('coluna employees.acesso_app_motorista').situacao, 'PARE')
+  assert.match(linha('coluna employees.acesso_app_motorista').detalhe, /^FALTA — /)
+  assert.equal(linha('coluna employee_dados_rh.cnh_vencimento').situacao, 'atenção')
+  assert.equal(linha('coluna employees.nome').situacao, 'ok')
+  await assert.rejects(db.exec(await arq('02-aplicar.sql')), /Faltam pré-requisitos no banco: employees.acesso_app_motorista/)
+  await db.close()
+  console.log('OK 1b: pré-checagem mostra cada coluna faltante; 02 recusa sem ela; sem a tabela de RH só avisa')
 }
 
 // ── 2. Faltando pré-requisito: nada é aplicado ──────────────────────────────

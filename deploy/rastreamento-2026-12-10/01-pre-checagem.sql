@@ -17,6 +17,25 @@ hist AS (
       $q$SELECT max(version) AS n FROM supabase_migrations.schema_migrations WHERE version < '20261210000001'$q$, false, true, '')))[1]::text
   END AS ultima_anterior
 ),
+-- Colunas usadas pelas migrations: uma linha por coluna (6 = motorista/veículo,
+-- 7 = fontes de hodômetro). obrigatoria = false: falta não impede (só avisa).
+colunas(ordem, tabela, coluna, obrigatoria, uso) AS (VALUES
+  (6, 'employees', 'nome', true, 'nome do motorista nos alertas e no trajeto'),
+  (6, 'employees', 'user_id', true, 'liga o login do app ao funcionário'),
+  (6, 'employees', 'acesso_app_motorista', true, 'quem pode usar o App Motorista'),
+  (6, 'vehicles', 'placa', true, 'placa nos alertas'),
+  (6, 'vehicles', 'responsavel_id', true, 'veículo atribuído ao motorista'),
+  (6, 'employee_dados_rh', 'cnh_vencimento', false, 'CNH vencida barra a jornada (sem ela, não barra)'),
+  (7, 'vehicle_fuel_logs', 'km_no_abastecimento', true, 'hodômetro do abastecimento'),
+  (7, 'vehicle_fuel_logs', 'data_abastecimento', true, 'data do abastecimento'),
+  (7, 'vehicle_fuel_logs', 'created_at', true, 'hora do lançamento do abastecimento'),
+  (7, 'inspection_checklists', 'km_atual', true, 'hodômetro do checklist'),
+  (7, 'inspection_checklists', 'data_inspecao', true, 'data do checklist'),
+  (7, 'heavy_vehicle_inspections', 'km_atual', true, 'hodômetro da inspeção'),
+  (7, 'heavy_vehicle_inspections', 'data_inspecao', true, 'data da inspeção'),
+  (7, 'maintenance_records', 'quilometragem', true, 'hodômetro da manutenção'),
+  (7, 'maintenance_records', 'data_realizada', true, 'data da manutenção')
+),
 checks(ordem, item, ok, detalhe) AS (
   SELECT 1, 'migrations 20261210000001..4 ainda não aplicadas',
          (SELECT aplicadas IS NULL FROM hist),
@@ -44,19 +63,15 @@ checks(ordem, item, ok, detalhe) AS (
          AND to_regclass('public.heavy_vehicle_inspections') IS NOT NULL AND to_regclass('public.maintenance_records') IS NOT NULL,
          'vehicle_fuel_logs, inspection_checklists, heavy_vehicle_inspections, maintenance_records'
   UNION ALL
-  SELECT 6, 'colunas de motorista',
-         (SELECT count(*) = 4 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'employees'
-            AND column_name IN ('nome', 'user_id', 'acesso_app_motorista', 'cnh_vencimento'))
-         AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'vehicles' AND column_name = 'responsavel_id'),
-         'employees.nome/user_id/acesso_app_motorista/cnh_vencimento, vehicles.responsavel_id'
-  UNION ALL
-  SELECT 7, 'colunas das fontes de hodômetro',
-         (SELECT count(*) = 8 FROM information_schema.columns WHERE table_schema = 'public' AND (table_name, column_name) IN (
-            ('vehicle_fuel_logs', 'km_no_abastecimento'), ('vehicle_fuel_logs', 'data_abastecimento'),
-            ('inspection_checklists', 'km_atual'), ('inspection_checklists', 'data_inspecao'),
-            ('heavy_vehicle_inspections', 'km_atual'), ('heavy_vehicle_inspections', 'data_inspecao'),
-            ('maintenance_records', 'quilometragem'), ('maintenance_records', 'data_realizada'))),
-         'km e data em cada fonte'
+  SELECT c.ordem, 'coluna ' || c.tabela || '.' || c.coluna,
+         EXISTS (SELECT 1 FROM information_schema.columns i
+                 WHERE i.table_schema = 'public' AND i.table_name = c.tabela AND i.column_name = c.coluna),
+         CASE WHEN EXISTS (SELECT 1 FROM information_schema.columns i
+                           WHERE i.table_schema = 'public' AND i.table_name = c.tabela AND i.column_name = c.coluna)
+              THEN c.uso
+              WHEN c.obrigatoria THEN 'FALTA — ' || c.uso
+              ELSE 'falta, mas não impede — ' || c.uso END
+  FROM colunas c
   UNION ALL
   SELECT 8, 'funções que as migrations usam',
          to_regprocedure('public.can_access_vehicle_record(uuid)') IS NOT NULL
@@ -81,7 +96,9 @@ checks(ordem, item, ok, detalhe) AS (
               ELSE 'não disponível: os agendamentos precisam ser feitos de outro jeito (ver LEIA-ME)' END
 )
 SELECT ordem, item,
-       CASE WHEN ok THEN 'ok' WHEN ordem = 11 THEN 'atenção' ELSE 'PARE' END AS situacao,
+       CASE WHEN ok THEN 'ok'
+            WHEN ordem = 11 OR item = 'coluna employee_dados_rh.cnh_vencimento' THEN 'atenção'
+            ELSE 'PARE' END AS situacao,
        detalhe
 FROM checks
-ORDER BY ordem;
+ORDER BY ordem, item;

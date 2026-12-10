@@ -247,7 +247,7 @@ Migration `20261210000003_rastreamento_jornadas_concorrentes_avistamentos.sql`.
   emprestado (B) inicia a jornada lendo o **QR** ou tocando em **"Iniciar jornada neste
   veículo?"** quando o app vê o beacon (check-in `beacon`). Vale para qualquer veículo da
   frota; o atalho do veículo atribuído continua só para o responsável. **CNH vencida**
-  (`employees.cnh_vencimento`) impede iniciar; sem data cadastrada não bloqueia.
+  (`employee_dados_rh.cnh_vencimento`, cadastro de RH) impede iniciar; sem data cadastrada não bloqueia.
   Pontos, KM do trecho e infrações ficam com B (a infração usa o motorista da jornada
   aberta naquele instante).
 - **Duas jornadas no mesmo veículo**: a **mais nova vale**. A anterior é encerrada no
