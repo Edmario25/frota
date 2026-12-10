@@ -1,3 +1,4 @@
+import { RastreamentoVeiculoSection } from "@/components/frota/RastreamentoVeiculoSection";
 import { useI18n } from "@/i18n";
 import { siteStatusLabel } from "@/i18n/siteStatus";
 import { useState, useEffect } from "react";
@@ -50,7 +51,6 @@ const vehicleFormSchema = z.object({
   obra_id: z.string().min(1, "Selecione a obra responsável pelo veículo"),
   tipo_uso: z.enum(['compartilhado', 'dedicado']),
   setor_id: z.string().optional(),
-  traccar_device_id: z.string().optional(), // ID numérico como string para o Input
 });
 
 interface VehicleFormModalProps {
@@ -101,7 +101,6 @@ export const VehicleFormModal = ({ open, onOpenChange, vehicle, onSubmit, employ
       obra_id: "",
       tipo_uso: "compartilhado",
       setor_id: "",
-      traccar_device_id: "",
     },
   });
 
@@ -250,9 +249,6 @@ export const VehicleFormModal = ({ open, onOpenChange, vehicle, onSubmit, employ
         obra_id: "",
         tipo_uso: ((vehicle as any).tipo_uso || "compartilhado") as "compartilhado" | "dedicado",
         setor_id: (vehicle as any).setor_id || "",
-        traccar_device_id: (vehicle as any).traccar_device_id != null
-          ? String((vehicle as any).traccar_device_id)
-          : "",
       });
     } else {
       form.reset({
@@ -279,7 +275,6 @@ export const VehicleFormModal = ({ open, onOpenChange, vehicle, onSubmit, employ
         obra_id: "",
         tipo_uso: "compartilhado",
         setor_id: "",
-        traccar_device_id: "",
       });
     }
   }, [vehicle, form]);
@@ -331,14 +326,11 @@ export const VehicleFormModal = ({ open, onOpenChange, vehicle, onSubmit, employ
         setor_id: values.setor_id === "none" ? null : values.setor_id || null,
       };
       
-      // Adicionar obra_id e traccar_device_id
-      const traccarId = values.traccar_device_id?.trim()
-        ? parseInt(values.traccar_device_id, 10)
-        : null;
+      // traccar_device_id fica fora de propósito: o Traccar foi desligado e o
+      // valor antigo no banco não deve ser apagado ao salvar.
       const submitData = {
         ...vehicleData,
         obra_id: values.obra_id,
-        traccar_device_id: isNaN(traccarId as number) ? null : traccarId,
       };
         
       console.log('Dados finais do veículo para envio:', submitData);
@@ -689,36 +681,8 @@ export const VehicleFormModal = ({ open, onOpenChange, vehicle, onSubmit, employ
               )} />
             </div>
 
-            {/* Traccar GPS */}
-            <div className="rounded-lg border border-sky-200 bg-sky-50/50 p-4 space-y-3">
-              <div className="flex items-center gap-2 text-sky-700">
-                <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                    d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                    d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
-                </svg>
-                <span className="text-sm font-semibold">{t("Rastreador GPS (Traccar)")}</span>
-              </div>
-              <FormField
-                control={form.control}
-                name="traccar_device_id"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel className="text-xs text-muted-foreground">{t("ID do Dispositivo Traccar")}</FormLabel>
-                    <FormControl>
-                      <Input
-                        placeholder={t("Ex: 42  (veja em Configurações → GPS / Traccar)")}
-                        {...field}
-                        className="font-mono"
-                      />
-                    </FormControl>
-                    <p className="text-xs text-muted-foreground">{t("Deixe em branco se o veículo não possui rastreador.")}</p>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-            </div>
+            {/* Rastreamento pelo app (substitui o antigo bloco do Traccar) */}
+            <RastreamentoVeiculoSection vehicle={vehicle as any} />
 
             <FormField
               control={form.control}

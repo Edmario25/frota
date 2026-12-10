@@ -1,3 +1,4 @@
+import { RastreamentoVeiculoSection } from "@/components/frota/RastreamentoVeiculoSection";
 import { useI18n } from "@/i18n";
 import { siteStatusLabel } from "@/i18n/siteStatus";
 import { useState, useEffect } from "react";
@@ -40,7 +41,6 @@ const heavyVehicleFormSchema = z.object({
   valor_aluguel_mensal: z.number().min(0).optional(),
   status: z.enum(['disponivel', 'em_uso', 'manutencao']).optional(),
   observacoes: z.string().optional(),
-  traccar_device_id: z.string().optional(),   // ID numérico como string para o Input
   tipo_propriedade: z.enum(['proprio', 'alugado']),
   fornecedor_id: z.string().optional(),
   numero_contrato_locacao: z.string().optional(),
@@ -143,7 +143,6 @@ export const HeavyVehicleFormModal = ({ open, onOpenChange, vehicle, onSubmit, e
       valor_aluguel_mensal: 0,
       status: "disponivel",
       observacoes: "",
-      traccar_device_id: "",
       tipo_propriedade: "proprio",
       fornecedor_id: "",
       numero_contrato_locacao: "",
@@ -217,9 +216,6 @@ export const HeavyVehicleFormModal = ({ open, onOpenChange, vehicle, onSubmit, e
         valor_aluguel_mensal: (vehicle as any).valor_aluguel_mensal || 0,
         status: vehicle.status as "disponivel" | "em_uso" | "manutencao",
         observacoes: vehicle.observacoes || "",
-        traccar_device_id: (vehicle as any).traccar_device_id != null
-          ? String((vehicle as any).traccar_device_id)
-          : "",
         tipo_propriedade: (vehicle.tipo_propriedade as "proprio" | "alugado") || "proprio",
         fornecedor_id: (vehicle as any).fornecedor_id || "",
         numero_contrato_locacao: (vehicle as any).numero_contrato_locacao || "",
@@ -250,7 +246,6 @@ export const HeavyVehicleFormModal = ({ open, onOpenChange, vehicle, onSubmit, e
         valor_aluguel_mensal: 0,
         status: "disponivel",
         observacoes: "",
-        traccar_device_id: "",
         tipo_propriedade: "proprio",
         fornecedor_id: "",
         numero_contrato_locacao: "",
@@ -302,12 +297,6 @@ export const HeavyVehicleFormModal = ({ open, onOpenChange, vehicle, onSubmit, e
         valor_aluguel_mensal: values.valor_aluguel_mensal || 0,
         status: values.status || 'disponivel',
         observacoes: values.observacoes || null,
-        // Sem o vínculo, a medição automática do rastreador não chega ao
-        // equipamento — justamente quem mais depende do gatilho por hora.
-        traccar_device_id: (() => {
-          const id = values.traccar_device_id?.trim() ? parseInt(values.traccar_device_id, 10) : null;
-          return id != null && !isNaN(id) ? id : null;
-        })(),
         tipo_propriedade: values.tipo_propriedade!,
         fornecedor_id: values.fornecedor_id || null,
         numero_contrato_locacao: values.numero_contrato_locacao?.trim() || null,
@@ -530,27 +519,6 @@ export const HeavyVehicleFormModal = ({ open, onOpenChange, vehicle, onSubmit, e
                 )}
               />
 
-              <FormField
-                control={form.control}
-                name="traccar_device_id"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t("ID do Dispositivo Traccar")}</FormLabel>
-                    <FormControl>
-                      <Input
-                        placeholder={t("Ex: 42  (veja em Configurações → GPS / Traccar)")}
-                        {...field}
-                        className="font-mono"
-                      />
-                    </FormControl>
-                    <p className="text-xs text-muted-foreground">
-                      {t("Deixe em branco se o veículo não possui rastreador.")}
-                    </p>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-
               <FormItem>
                 <FormLabel>{t("Plano de manutenção")}</FormLabel>
                 <Select value={planoId} onValueChange={setPlanoId}>
@@ -712,6 +680,9 @@ export const HeavyVehicleFormModal = ({ open, onOpenChange, vehicle, onSubmit, e
                 )}
               />
             </div>
+
+            {/* Rastreamento pelo app */}
+            <RastreamentoVeiculoSection vehicle={vehicle as any} />
 
             <FormField
               control={form.control}

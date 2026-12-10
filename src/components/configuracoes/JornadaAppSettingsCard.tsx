@@ -1,3 +1,4 @@
+import { montarBeacon, beaconDuplicado, type BeaconLinha } from "@/lib/rastreamento/beaconCadastro";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -118,26 +119,14 @@ export function JornadaAppSettingsCard({ veiculos }: { veiculos: { id: string; p
     }
   };
 
+  const placa = (id: string) => veiculos.find((v) => v.id === id)?.placa ?? "—";
+
   const salvarBeacon = async () => {
     if (!novo.vehicle_id) { toast.error("Escolha o veículo."); return; }
-    if (novo.tipo === "ibeacon" && (novo.major.trim() === "" || novo.minor.trim() === "")) {
-      toast.error("Informe major e minor: beacons de fábrica vêm com o mesmo UUID, e é o major/minor que separa um veículo do outro.");
-      return;
-    }
-    const num = (v: string) => (v.trim() === "" ? null : Number(v));
-    const hex = (v: string) => v.replace(/[^0-9a-f]/gi, "").toLowerCase() || null;
-    const linha = {
-      vehicle_id: novo.vehicle_id,
-      tipo: novo.tipo,
-      uuid: novo.tipo === "ibeacon" ? novo.uuid.trim().toLowerCase() || null : null,
-      major: novo.tipo === "ibeacon" ? num(novo.major) : null,
-      minor: novo.tipo === "ibeacon" ? num(novo.minor) : null,
-      namespace_id: novo.tipo === "eddystone" ? hex(novo.namespace_id) : null,
-      instance_id: novo.tipo === "eddystone" ? hex(novo.instance_id) : null,
-      mac: novo.tipo !== "eddystone" ? (hex(novo.mac)?.match(/.{2}/g)?.join(":").toUpperCase() ?? null) : null,
-      descricao: novo.descricao.trim() || null,
-      ativo: true,
-    };
+    const { linha, erro } = montarBeacon(novo.vehicle_id, novo);
+    if (erro) { toast.error(erro); return; }
+    const dup = beaconDuplicado(linha!, beacons as BeaconLinha[]);
+    if (dup) { toast.error(`Este beacon já está cadastrado no veículo ${placa(dup.vehicle_id)}. Remova de lá antes ou confira o major/minor.`); return; }
     const { error } = await (supabase as any).from("frota_veiculo_beacons").upsert(linha, { onConflict: "vehicle_id" });
     if (error) {
       toast.error(error.code === "23514"
@@ -157,7 +146,6 @@ export function JornadaAppSettingsCard({ veiculos }: { veiculos: { id: string; p
     qc.invalidateQueries({ queryKey: ["frota_veiculo_beacons"] });
   };
 
-  const placa = (id: string) => veiculos.find((v) => v.id === id)?.placa ?? "—";
 
   return (
     <>
