@@ -14,6 +14,9 @@ import { bateriaSemRestricao, pedirBateriaSemRestricao } from "@/lib/rastreament
 import { useToast } from "@/hooks/use-toast";
 import { QrScannerModal } from "@/pages/app/sms/QrScannerModal";
 import { cn } from "@/lib/utils";
+import { KmPainelDialog } from "./KmPainelDialog";
+import type { KmInformado } from "@/lib/rastreamento/jornada";
+import type { ModoKmPainel } from "@/lib/rastreamento/kmPainel";
 
 const CHAVE_CONSENTIMENTO = "rastreamento_consentimento_v1";
 
@@ -35,6 +38,10 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
   const [ocupado, setOcupado] = useState(false);
   const [bateriaOk, setBateriaOk] = useState<boolean | null>(null);
   const [lerQr, setLerQr] = useState(false);
+  // Tela do KM do painel (iniciar ou encerrar).
+  const [pedirKm, setPedirKm] = useState<{
+    momento: "inicio" | "fim"; placa: string | null; modo: Exclude<ModoKmPainel, "nao">; referencia: number | null; config?: any;
+  } | null>(null);
   /** Início pendente de consentimento: veículo atribuído (null) ou lido por QR. */
   const [pendente, setPendente] = useState<{ id: string; placa: string | null; checkin: "atribuido" | "qr" | "beacon"; config?: any } | null>(null);
 
@@ -46,13 +53,16 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
 
   const ativaOutroVeiculo = j.ativa && vehicle && j.ativa.vehicle_id !== vehicle.id;
 
-  const iniciar = async (alvo = pendente ?? (vehicle ? { id: vehicle.id, placa: vehicle.placa, checkin: "atribuido" as const } : null)) => {
+  const iniciar = async (
+    alvo = pendente ?? (vehicle ? { id: vehicle.id, placa: vehicle.placa, checkin: "atribuido" as const } : null),
+    km: KmInformado | null = null,
+  ) => {
     if (!alvo) return;
     setOcupado(true);
     try {
       await j.iniciarJornada(
         { id: alvo.id, placa: alvo.placa },
-        { checkin: alvo.checkin, ...(alvo.config !== undefined ? { config: alvo.config } : {}) },
+        { checkin: alvo.checkin, km, ...(alvo.config !== undefined ? { config: alvo.config } : {}) },
       );
       toast({
         title: "Jornada iniciada",
@@ -63,13 +73,44 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
     } finally {
       setOcupado(false);
       setPendente(null);
+      setPedirKm(null);
     }
+  };
+
+  /** Depois do consentimento: pede o KM do painel se a frota exige (config guardada serve offline). */
+  const continuarInicio = async (alvo: NonNullable<typeof pendente>) => {
+    let cfg = alvo.config;
+    if (cfg === undefined) {
+      try { cfg = await j.buscarConfigRastreamento(alvo.id); } catch { cfg = null; }
+    }
+    const modo: ModoKmPainel = cfg?.km_painel ?? "obrigatorio";
+    const comCfg = { ...alvo, config: cfg };
+    setPendente(comCfg);
+    if (modo === "nao") { void iniciar(comCfg); return; }
+    setPedirKm({
+      momento: "inicio", modo, placa: alvo.placa ?? cfg?.veiculo?.placa ?? null,
+      referencia: cfg?.veiculo?.km_referencia != null ? Number(cfg.veiculo.km_referencia) : null, config: cfg,
+    });
   };
 
   const pedirInicio = (alvo: NonNullable<typeof pendente>) => {
     setPendente(alvo);
-    if (localStorage.getItem(CHAVE_CONSENTIMENTO)) void iniciar(alvo);
+    if (localStorage.getItem(CHAVE_CONSENTIMENTO)) void continuarInicio(alvo);
     else setConsentir(true);
+  };
+
+  /** Encerrar: pede o KM do painel se a frota exige; senão, a confirmação simples. */
+  const pedirFim = async () => {
+    const ativa = j.ativa;
+    if (!ativa) return;
+    let cfg: any = null;
+    try { cfg = await j.buscarConfigRastreamento(ativa.vehicle_id); } catch { cfg = null; }
+    const modo: ModoKmPainel = cfg?.km_painel ?? "obrigatorio";
+    if (modo === "nao") { setConfirmarFim(true); return; }
+    setPedirKm({
+      momento: "fim", modo, placa: ativa.placa ?? null,
+      referencia: ativa.km_inicio ?? (cfg?.veiculo?.km_referencia != null ? Number(cfg.veiculo.km_referencia) : null),
+    });
   };
 
   /** QR do veículo lido: confere a placa (online) e inicia com check-in por QR. */
@@ -94,14 +135,15 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
       ? "bg-amber-50 text-amber-800 border-amber-300"
       : "bg-slate-50 text-slate-600 border-slate-200";
 
-  const encerrar = async () => {
+  const encerrar = async (km: KmInformado | null = null) => {
     setOcupado(true);
     try {
-      await j.encerrarJornada();
+      await j.encerrarJornada(km);
       toast({ title: "Jornada encerrada", description: "A localização parou de ser registrada." });
     } finally {
       setOcupado(false);
       setConfirmarFim(false);
+      setPedirKm(null);
     }
   };
 
@@ -182,6 +224,17 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
                 <button onClick={() => j.dispensarAvisoEncerramento()} className="font-semibold">OK</button>
               </div>
             )}
+            {j.beaconAppFechado === "sem_permissao" && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 space-y-1.5">
+                <p>
+                  Para o app reconhecer o veículo mesmo fechado, permita a localização <b>o tempo todo</b>.
+                  Só é usada quando o celular encontra o beacon de um veículo da frota.
+                </p>
+                <button onClick={() => j.permitirBeaconAppFechado()} className="rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white">
+                  Permitir
+                </button>
+              </div>
+            )}
             {j.sugestaoVeiculo && (
               <div className="rounded-xl border border-blue-200 bg-blue-50 px-3 py-3 text-sm text-blue-900 space-y-2">
                 <p className="flex items-center gap-2 font-semibold">
@@ -252,7 +305,7 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
 
         {j.ativa ? (
           <button
-            onClick={() => setConfirmarFim(true)}
+            onClick={() => { void pedirFim(); }}
             disabled={ocupado}
             className="w-full flex items-center justify-center gap-2 rounded-xl bg-red-600 py-3 text-sm font-semibold text-white active:scale-[0.98] disabled:opacity-60"
           >
@@ -334,7 +387,7 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
             <AlertDialogAction
               onClick={() => {
                 localStorage.setItem(CHAVE_CONSENTIMENTO, new Date().toISOString());
-                void iniciar(pendente);
+                if (pendente) void continuarInicio(pendente);
               }}
             >
               Concordo e iniciar
@@ -342,6 +395,22 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {pedirKm && (
+        <KmPainelDialog
+          aberto
+          momento={pedirKm.momento}
+          placa={pedirKm.placa}
+          modo={pedirKm.modo}
+          referencia={pedirKm.referencia}
+          ocupado={ocupado}
+          onCancelar={() => { setPedirKm(null); if (pedirKm.momento === "inicio") setPendente(null); }}
+          onConfirmar={(km) => {
+            if (pedirKm.momento === "fim") void encerrar(km);
+            else if (pendente) void iniciar({ ...pendente, config: pedirKm.config }, km);
+          }}
+        />
+      )}
 
       <AlertDialog open={confirmarFim} onOpenChange={setConfirmarFim}>
         <AlertDialogContent>
@@ -353,7 +422,7 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Continuar rastreando</AlertDialogCancel>
-            <AlertDialogAction onClick={encerrar}>Encerrar</AlertDialogAction>
+            <AlertDialogAction onClick={() => { void encerrar(); }}>Encerrar</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

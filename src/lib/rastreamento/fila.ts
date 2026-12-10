@@ -53,6 +53,9 @@ export interface SessaoFila {
   checkin?: "atribuido" | "qr" | "beacon";
   /** Encerrada sozinha: "parado", "fim_turno". */
   encerramento_motivo?: string | null;
+  /** KM do painel digitado pelo motorista (conferência de hodômetro). */
+  km_inicio?: number | null;
+  km_fim?: number | null;
 }
 
 export interface ArmazemRastreamento {
@@ -97,6 +100,11 @@ export interface SessaoPayload {
   dispositivo?: Record<string, unknown>;
   checkin?: "atribuido" | "qr" | "beacon";
   encerramento_motivo?: string | null;
+  km_inicio?: number | null;
+  km_fim?: number | null;
+  /** Caminho da foto do painel no Storage (preenchido quando a foto sobe). */
+  km_inicio_foto?: string;
+  km_fim_foto?: string;
 }
 
 export type EventoPayload = Omit<EventoFila, "sessao_id" | "ms">;
@@ -188,6 +196,8 @@ export class Sincronizador {
       dispositivo: s.dispositivo,
       checkin: s.checkin ?? "atribuido",
       encerramento_motivo: s.encerramento_motivo ?? null,
+      km_inicio: s.km_inicio ?? null,
+      km_fim: s.km_fim ?? null,
     };
   }
 

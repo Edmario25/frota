@@ -19,7 +19,8 @@ import {
   type Acao, type ConfigAtribuicao, type ContextoAtribuicao, type EstadoAtribuicao, type MotivoEncerramento,
 } from "./atribuicao";
 import { ScannerBeacon, type BeaconCadastrado, type StatusBeacon } from "./beacon";
-import { ControleAvistamento, FilaAvistamentos } from "./avistamentos";
+import { ControleAvistamento, FilaAvistamentos, type Avistamento } from "./avistamentos";
+import { FotosKm, type ModoKmPainel } from "./kmPainel";
 
 /** Por que a jornada terminou sem o motorista tocar em Encerrar. */
 export type MotivoFim = MotivoEncerramento | "substituida";
@@ -35,9 +36,14 @@ export interface ConfigRastreamento {
   raio_carona_m: number;
   encerrar_parado_h: number;
   fim_turno: string | null;
-  veiculo: { id: string; placa: string | null; responsavel: boolean } | null;
+  /** KM do painel ao iniciar/encerrar a jornada. */
+  km_painel?: ModoKmPainel;
+  veiculo: { id: string; placa: string | null; responsavel: boolean; km_referencia?: number | null } | null;
   beacon: BeaconCadastrado | null;
 }
+
+/** KM do painel e foto (data URL) informados ao iniciar ou encerrar. */
+export interface KmInformado { km: number | null; foto?: string | null }
 
 export interface EstadoJornada {
   carregado: boolean;
@@ -60,6 +66,8 @@ export interface EstadoJornada {
   encerradaAutomaticamente: MotivoFim | null;
   /** Sem jornada: beacon de um veículo por perto ("Iniciar jornada neste veículo?"). */
   sugestaoVeiculo: { vehicle_id: string; placa: string | null } | null;
+  /** Beacon com o app fechado: ligado, falta "Permitir o tempo todo", ou indisponível. */
+  beaconAppFechado: "ativo" | "sem_permissao" | "indisponivel" | null;
   beacon: StatusBeacon | "sem_beacon";
   beaconErro: string | null;
   beaconVistoEm: number | null;
@@ -86,6 +94,7 @@ let estado: EstadoJornada = {
   avisoEncerramento: null,
   encerradaAutomaticamente: null,
   sugestaoVeiculo: null,
+  beaconAppFechado: null,
   beacon: "sem_beacon",
   beaconErro: null,
   beaconVistoEm: null,
@@ -107,8 +116,13 @@ export function assinar(f: () => void) {
 // ─── Envio ───────────────────────────────────────────────────────────────────
 
 const enviar: EnviarLote = async (sessao, pontos, eventos = []) => {
+  const fotosOk = await subirFotosKm(sessao.id);
+  // Fechamento da jornada com foto ainda no celular: espera subir (até 3 dias).
+  if (!fotosOk && sessao.encerrada_em && pontos.length === 0 && eventos.length === 0) {
+    throw new Error("A foto do painel ainda não subiu.");
+  }
   const { data, error } = await (supabase as any).rpc("frota_app_enviar_posicoes", {
-    p_sessao: sessao,
+    p_sessao: { ...sessao, ...fotosKm.caminhos(sessao.id) },
     p_pontos: pontos,
     p_eventos: eventos,
   });
@@ -130,6 +144,34 @@ const enviar: EnviarLote = async (sessao, pontos, eventos = []) => {
   }
   return resposta;
 };
+
+// ─── Foto do painel (sobe quando houver sinal) ───────────────────────────────
+
+const fotosKm = new FotosKm(
+  typeof localStorage !== "undefined"
+    ? localStorage
+    : { getItem: () => null, setItem: () => {}, removeItem: () => {}, key: () => null, length: 0 },
+);
+
+/** Sobe as fotos pendentes da jornada. false: ficou alguma para depois. */
+async function subirFotosKm(sessaoId: string): Promise<boolean> {
+  let ok = true;
+  for (const f of fotosKm.pendentes(sessaoId)) {
+    if (Date.now() - f.em > 3 * 24 * 3600_000) { fotosKm.desistir(sessaoId, f.momento); continue; }
+    const uid = (await supabase.auth.getSession()).data.session?.user?.id;
+    if (!uid) { ok = false; continue; }
+    try {
+      const blob = await (await fetch(f.dataUrl)).blob();
+      const path = `${uid}/${sessaoId}-${f.momento}.jpg`;
+      const { error } = await supabase.storage.from("rastreamento-km").upload(path, blob, { contentType: "image/jpeg", upsert: true });
+      if (error) { ok = false; continue; }
+      fotosKm.enviada(sessaoId, f.momento, path);
+    } catch {
+      ok = false;
+    }
+  }
+  return ok;
+}
 
 // ─── Parâmetros (guardados para funcionar offline) ───────────────────────────
 
@@ -494,7 +536,10 @@ export async function prepararRastreamento(userId: string) {
   }
 
   if (!relogio) {
-    relogio = setInterval(() => { void sincronizarAgora(); void enviarAvistamentos(); }, INTERVALO_SYNC_MS);
+    relogio = setInterval(() => { void sincronizarAgora(); void drenarSegundoPlano(); void enviarAvistamentos(); }, INTERVALO_SYNC_MS);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", aoVoltarAoApp);
+    fotosKm.podar();
+    void drenarSegundoPlano();
     window.addEventListener("online", aoVoltarRede);
   }
   void sincronizarAgora();
@@ -502,7 +547,13 @@ export async function prepararRastreamento(userId: string) {
 
 /** Logout: para a coleta deste usuário (os pontos ficam na fila). */
 export async function liberarRastreamento() {
-  await desligarDetectorFrota();
+  await desligarDetectorFrota({ esquecer: true });
+  const token = usuarioAtual ? localStorage.getItem(chaveToken()) : null;
+  if (token) {
+    localStorage.removeItem(chaveToken());
+    void (supabase as any).rpc("frota_app_revogar_token_avistamentos", { p_token: token }).then(() => {}, () => {});
+  }
+  if (typeof document !== "undefined") document.removeEventListener("visibilitychange", aoVoltarAoApp);
   await pararColeta();
   if (relogioTick) { clearInterval(relogioTick); relogioTick = null; }
   await scanner?.parar();
@@ -521,7 +572,7 @@ export async function liberarRastreamento() {
  */
 export async function iniciarJornada(
   veiculo: { id: string; placa?: string | null },
-  opcoes: { checkin?: Checkin; config?: ConfigRastreamento | null } = {},
+  opcoes: { checkin?: Checkin; config?: ConfigRastreamento | null; km?: KmInformado | null } = {},
 ) {
   if (!usuarioAtual) throw new Error("Entre no app antes de iniciar a jornada.");
   if (estado.ativa) return estado.ativa;
@@ -542,6 +593,7 @@ export async function iniciarJornada(
     checkin,
     iniciada_em: new Date().toISOString(),
     encerrada_em: null,
+    km_inicio: opcoes.km?.km ?? null,
     dispositivo: {
       plataforma: modoColeta(),
       agente: typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 200) : null,
@@ -552,6 +604,7 @@ export async function iniciarJornada(
   await desligarDetectorFrota();
   localStorage.removeItem(`rastreamento_encerrada_auto:${usuarioAtual}`);
   atualizar({ encerradaAutomaticamente: null, avisoEncerramento: null });
+  if (opcoes.km?.foto) fotosKm.guardar(sessao.id, "inicio", opcoes.km.foto);
   // Jornada e contexto da atribuição existem antes do primeiro ponto.
   await armazem.salvarSessao(sessao);
   atualizar({ ativa: sessao });
@@ -573,9 +626,10 @@ export async function iniciarJornada(
 }
 
 /** Encerra a jornada. Com `motivo`, foi o app que encerrou sozinho (parado, fim do turno). */
-export async function encerrarJornada(motivo?: MotivoFim) {
+export async function encerrarJornada(motivo?: MotivoFim, km?: KmInformado | null) {
   const ativa = estado.ativa;
   if (!ativa) return;
+  if (km?.foto) fotosKm.guardar(ativa.id, "fim", km.foto);
   await pararColeta();
   ultimaGuardada = null;
   await cadeia;   // pontos e eventos já decididos entram na fila antes do fechamento
@@ -583,6 +637,7 @@ export async function encerrarJornada(motivo?: MotivoFim) {
     ...ativa,
     encerrada_em: new Date().toISOString(),
     encerramento_motivo: motivo ?? "motorista",
+    km_fim: km?.km ?? null,
   };
   await armazem.salvarSessao(fechada);
   await desligarAtribuicao(ativa.id);
@@ -609,7 +664,84 @@ const filaAvistamentos = new FilaAvistamentos(
 const controleAvistamento = new ControleAvistamento();
 let detectorFrota: ScannerBeacon | null = null;
 let relogioSugestao: ReturnType<typeof setInterval> | null = null;
+let listaFrota: BeaconFrota[] = [];
 const CHAVE_BEACONS_FROTA = "rastreamento_beacons_frota";
+
+/** Plugin nativo (Android): scan com o app fechado — ver BeaconSegundoPlano.java. */
+interface PluginSegundoPlano {
+  ativarSegundoPlano(o: { beacons: BeaconFrota[]; url: string; chave: string; token: string }):
+    Promise<{ ativo: boolean; erro: string | null; localizacaoSempre: boolean }>;
+  desativarSegundoPlano(o: { esquecer?: boolean }): Promise<void>;
+  lerAvistamentos(): Promise<{ avistamentos: Avistamento[] }>;
+  lerSugestao(): Promise<{ vehicle_id?: string; placa?: string; ms?: number }>;
+  pedirLocalizacaoSempre(): Promise<void>;
+}
+const nativoBg = () => plugin<PluginSegundoPlano>("ScannerBeacon");
+const chaveToken = () => `rastreamento_token_avist:${usuarioAtual}`;
+
+/** Token deste aparelho, só para enviar avistamentos com o app fechado. */
+async function tokenAparelho(): Promise<string | null> {
+  const guardado = localStorage.getItem(chaveToken());
+  if (guardado) return guardado;
+  try {
+    const { data, error } = await (supabase as any).rpc("frota_app_token_avistamentos");
+    if (error || typeof data !== "string") return null;
+    localStorage.setItem(chaveToken(), data);
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function ligarSegundoPlano(beacons: BeaconFrota[]) {
+  const n = nativoBg();
+  if (!n || beacons.length === 0) return;
+  const token = await tokenAparelho();
+  if (!token || estado.ativa) return;
+  try {
+    const r = await n.ativarSegundoPlano({
+      beacons,
+      url: (supabase as any).supabaseUrl,
+      chave: (supabase as any).supabaseKey,
+      token,
+    });
+    atualizar({ beaconAppFechado: !r.ativo ? "indisponivel" : r.localizacaoSempre ? "ativo" : "sem_permissao" });
+  } catch {
+    atualizar({ beaconAppFechado: "indisponivel" });
+  }
+}
+
+/** "Permitir o tempo todo" (Android 10+) para o beacon com o app fechado. */
+export async function permitirBeaconAppFechado() {
+  await nativoBg()?.pedirLocalizacaoSempre().catch(() => {});
+  if (!estado.ativa && listaFrota.length) void ligarSegundoPlano(listaFrota);
+}
+
+/** Traz do Android o que foi visto com o app fechado (avistamentos e sugestão). */
+async function drenarSegundoPlano() {
+  const n = nativoBg();
+  if (!n) return;
+  try {
+    const { avistamentos } = await n.lerAvistamentos();
+    for (const a of avistamentos ?? []) {
+      if (a?.uid && a?.vehicle_id) filaAvistamentos.adicionar({ ...a, ms: a.ms ?? Date.parse(a.t) });
+    }
+    if (avistamentos?.length) void enviarAvistamentos();
+    const s = await n.lerSugestao();
+    if (s?.vehicle_id && !estado.ativa && Date.now() - (s.ms ?? 0) < 15 * 60_000) {
+      controleAvistamento.visto(s.vehicle_id, Date.now());
+      if (!listaFrota.some((b) => b.vehicle_id === s.vehicle_id)) {
+        atualizar({ sugestaoVeiculo: { vehicle_id: s.vehicle_id, placa: s.placa ?? null } });
+      } else {
+        atualizarSugestao(listaFrota);
+      }
+    }
+  } catch { /* plugin antigo (APK sem o scan em segundo plano) */ }
+}
+
+const aoVoltarAoApp = () => {
+  if (typeof document !== "undefined" && document.visibilityState === "visible") void drenarSegundoPlano();
+};
 
 async function beaconsDaFrota(): Promise<BeaconFrota[]> {
   try {
@@ -650,7 +782,9 @@ function atualizarSugestao(beacons: BeaconFrota[]) {
 async function ligarDetectorFrota() {
   if (detectorFrota || estado.ativa || !usuarioAtual) return;
   const beacons = await beaconsDaFrota();
+  listaFrota = beacons;
   if (beacons.length === 0 || estado.ativa || detectorFrota) return;
+  void ligarSegundoPlano(beacons);
   const det = new ScannerBeacon(beacons, (ms, rssi, b) => {
     const veic = (b as BeaconFrota).vehicle_id;
     if (controleAvistamento.visto(veic, ms).registrar) {
@@ -671,7 +805,10 @@ async function ligarDetectorFrota() {
   relogioSugestao = setInterval(() => atualizarSugestao(beacons), 30_000);
 }
 
-async function desligarDetectorFrota() {
+async function desligarDetectorFrota(opcoes: { esquecer?: boolean } = {}) {
+  // Jornada aberta (o scan da jornada assume) ou logout: desliga o do app fechado.
+  await nativoBg()?.desativarSegundoPlano({ esquecer: !!opcoes.esquecer }).catch(() => {});
+  atualizar({ beaconAppFechado: null });
   if (relogioSugestao) { clearInterval(relogioSugestao); relogioSugestao = null; }
   const det = detectorFrota;
   detectorFrota = null;

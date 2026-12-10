@@ -155,8 +155,61 @@ public class ScannerBeaconPlugin extends Plugin {
         callback = null;
     }
 
+    // ─── Com o app FECHADO (sem jornada): o Android acorda o app ao ver o beacon ──
+
+    /** beacons: lista da frota; url/chave: Supabase; token: do aparelho (só envia avistamentos). */
+    @PluginMethod
+    public void ativarSegundoPlano(PluginCall call) {
+        JSArray lista = call.getArray("beacons", null);
+        String erro = BeaconSegundoPlano.ativar(getContext(), lista,
+            call.getString("url", ""), call.getString("chave", ""), call.getString("token", ""));
+        JSObject o = new JSObject();
+        o.put("ativo", erro == null);
+        o.put("erro", erro);
+        o.put("localizacaoSempre", BeaconSegundoPlano.temLocalizacaoSempre(getContext()));
+        call.resolve(o);
+    }
+
+    @PluginMethod
+    public void desativarSegundoPlano(PluginCall call) {
+        BeaconSegundoPlano.desativar(getContext(), call.getBoolean("esquecer", false));
+        call.resolve();
+    }
+
+    /** Avistamentos gravados com o app fechado e ainda não enviados (e limpa a lista). */
+    @PluginMethod
+    public void lerAvistamentos(PluginCall call) {
+        JSObject o = new JSObject();
+        o.put("avistamentos", BeaconSegundoPlano.retirarPendentes(getContext()));
+        call.resolve(o);
+    }
+
+    /** Último veículo sugerido pela notificação ({vehicle_id, placa, ms}) — e limpa. */
+    @PluginMethod
+    public void lerSugestao(PluginCall call) {
+        JSObject o = new JSObject();
+        JSONObject s = BeaconSegundoPlano.retirarSugestao(getContext());
+        if (s != null) {
+            o.put("vehicle_id", s.optString("vehicle_id", null));
+            o.put("placa", s.optString("placa", null));
+            o.put("ms", s.optLong("ms", 0));
+        }
+        call.resolve(o);
+    }
+
+    /** Android 10+: o scan com o app fechado precisa de "Permitir o tempo todo". */
+    @PluginMethod
+    public void pedirLocalizacaoSempre(PluginCall call) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
+            && !BeaconSegundoPlano.temLocalizacaoSempre(getContext()) && getActivity() != null) {
+            androidx.core.app.ActivityCompat.requestPermissions(getActivity(),
+                new String[] { android.Manifest.permission.ACCESS_BACKGROUND_LOCATION }, 4711);
+        }
+        call.resolve();
+    }
+
     /** Leitura dos campos do cadastro, venha do call ou de um item da lista. */
-    private static class Campos {
+    static class Campos {
         private final JSONObject o;
         Campos(JSONObject o) { this.o = o; }
         String getString(String k, String padrao) {
@@ -167,7 +220,7 @@ public class ScannerBeaconPlugin extends Plugin {
         }
     }
 
-    private ScanFilter montarFiltro(Campos call) {
+    static ScanFilter montarFiltro(Campos call) {
         String tipo = call.getString("tipo", "");
         ScanFilter.Builder f = new ScanFilter.Builder();
 

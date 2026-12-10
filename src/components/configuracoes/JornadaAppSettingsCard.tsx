@@ -19,6 +19,9 @@ interface ParametrosJornada {
   rastreamento_encerrar_parado_h: number;
   rastreamento_fim_turno: string | null;
   rastreamento_prazo_confirmacao_h: number;
+  rastreamento_km_painel: "nao" | "opcional" | "obrigatorio";
+  rastreamento_km_tolerancia_km: number;
+  rastreamento_km_tolerancia_pct: number;
 }
 
 interface Beacon {
@@ -42,6 +45,9 @@ const PADRAO: ParametrosJornada = {
   rastreamento_encerrar_parado_h: 4,
   rastreamento_fim_turno: null,
   rastreamento_prazo_confirmacao_h: 24,
+  rastreamento_km_painel: "obrigatorio",
+  rastreamento_km_tolerancia_km: 5,
+  rastreamento_km_tolerancia_pct: 10,
 };
 
 const CAMPOS: { campo: keyof ParametrosJornada; rotulo: string; ajuda: string; min: number; max: number; passo?: number }[] = [
@@ -50,6 +56,8 @@ const CAMPOS: { campo: keyof ParametrosJornada; rotulo: string; ajuda: string; m
   { campo: "rastreamento_raio_carona_m", rotulo: "Raio de carona (m)", ajuda: "Sem resposta e mais longe que isto da vaga = carona presumida.", min: 100, max: 5000 },
   { campo: "rastreamento_encerrar_parado_h", rotulo: "Encerrar parado após (h)", ajuda: "Estacionado por este tempo, a jornada encerra sozinha (aviso 15 min antes).", min: 0.5, max: 24, passo: 0.5 },
   { campo: "rastreamento_prazo_confirmacao_h", rotulo: "Prazo para conferir trecho (h)", ajuda: "Trecho não confirmado que ninguém resolver sai do KM depois disto.", min: 1, max: 168 },
+  { campo: "rastreamento_km_tolerancia_km", rotulo: "Tolerância do hodômetro (km)", ajuda: "Diferença entre o hodômetro e o KM das jornadas aceita sem alerta.", min: 0, max: 1000 },
+  { campo: "rastreamento_km_tolerancia_pct", rotulo: "Tolerância do hodômetro (%)", ajuda: "Ou esta porcentagem do trecho, o que for maior (o GPS mede um pouco menos que o painel).", min: 0, max: 100 },
 ];
 
 const VAZIO = { vehicle_id: "", tipo: "ibeacon" as Beacon["tipo"], uuid: "", major: "", minor: "", namespace_id: "", instance_id: "", mac: "", descricao: "" };
@@ -187,6 +195,22 @@ export function JornadaAppSettingsCard({ veiculos }: { veiculos: { id: string; p
                     <p className="text-xs text-muted-foreground">{c.ajuda}</p>
                   </div>
                 ))}
+                <div className="space-y-1">
+                  <label className="text-sm font-medium">KM do painel na jornada</label>
+                  <select
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+                    value={p.rastreamento_km_painel}
+                    onChange={(e) => setP({ ...p, rastreamento_km_painel: e.target.value as ParametrosJornada["rastreamento_km_painel"] })}
+                  >
+                    <option value="obrigatorio">Obrigatório ao iniciar e encerrar</option>
+                    <option value="opcional">Opcional</option>
+                    <option value="nao">Não pedir</option>
+                  </select>
+                  <p className="text-xs text-muted-foreground">
+                    O motorista digita o hodômetro (foto opcional). Junto com abastecimento, checklist e manutenção, o sistema
+                    confere o hodômetro com o KM das jornadas e avisa "X km sem jornada".
+                  </p>
+                </div>
                 <div className="space-y-1">
                   <label className="text-sm font-medium">Fim do turno</label>
                   <Input

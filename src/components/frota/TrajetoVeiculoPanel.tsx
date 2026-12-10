@@ -41,7 +41,7 @@ interface EventoJornada {
 
 interface AlertaJornada {
   id: string;
-  tipo: "sem_resposta" | "carona_presumida" | "beacon_sem_sinal";
+  tipo: "sem_resposta" | "carona_presumida" | "beacon_sem_sinal" | "jornada_substituida" | "em_uso_sem_jornada" | "km_sem_jornada";
   mensagem: string;
   de: string | null;
   ate: string | null;
@@ -372,7 +372,9 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">
                   {format(new Date(a.criado_em), "dd/MM HH:mm")}
-                  {a.de && a.ate ? ` · trecho ${format(new Date(a.de), "HH:mm")}–${format(new Date(a.ate), "HH:mm")}` : ""}
+                  {a.de && a.ate && a.de !== a.ate
+                    ? ` · trecho ${format(new Date(a.de), "HH:mm")}–${format(new Date(a.ate), new Date(a.ate).toDateString() === new Date(a.de).toDateString() ? "HH:mm" : "dd/MM HH:mm")}`
+                    : ""}
                 </p>
                 <div className="mt-2 flex flex-wrap gap-2">
                   {a.tipo === "sem_resposta" && (

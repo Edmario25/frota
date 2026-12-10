@@ -269,11 +269,48 @@ Migration `20261210000003_rastreamento_jornadas_concorrentes_avistamentos.sql`.
 - **Web**: cada trecho do trajeto tem a cor do motorista, com legenda (nome e km de cada
   um); cinza continua sendo fora do veículo; tracejado, coletado sem sinal.
 
+## Beacon com o app fechado e conferência de hodômetro
+
+Migration `20261210000004_rastreamento_beacon_segundo_plano_hodometro.sql` e APK 1.4.
+
+- **Beacon com o app fechado** (Android 8+): sem jornada aberta, o app entrega ao próprio
+  Android a lista de beacons da frota (`startScan` com `PendingIntent`). O chip de Bluetooth
+  procura e acorda o app (`BeaconReceiver`) só quando vê um deles, mesmo fechado e com a
+  tela apagada; religa depois de reiniciar o celular. A cada minuto por veículo: pega uma
+  posição com velocidade, grava o avistamento, tenta enviar na hora e mostra a notificação
+  "Iniciar jornada no veículo X?" (ou "andando sem jornada"). O envio sem login usa um
+  **token do aparelho** (`frota_app_avistamentos_por_token`), que só registra avistamentos,
+  é revogado no logout e vale para no máximo 3 aparelhos por motorista. Sem rede, fica no
+  celular e sobe no próximo avistamento ou quando o app abrir. Com jornada aberta, desliga.
+  Precisa de **"Permitir localização o tempo todo"** (o app mostra o botão).
+- **KM do painel**: ao iniciar e ao encerrar a jornada o app pede o hodômetro, com foto
+  opcional (bucket privado `rastreamento-km`; sem sinal a foto fica no celular e sobe
+  depois). Configurável: obrigatório, opcional ou não pedir. Avisa se o KM digitado for
+  menor que o último conhecido ou muito acima.
+- **Conferência de hodômetro** (`frota_conferir_hodometro`, pg_cron de hora em hora):
+  junta as leituras de abastecimento, checklist, inspeção de pesados, manutenção e da
+  jornada (`frota_leituras_hodometro`). Para cada par seguido, compara o que o hodômetro
+  andou com o KM rastreado no intervalo (só trechos confirmados, dentro da mesma jornada
+  ou do mesmo rastreador; o salto entre jornadas não conta). Se a diferença passar de
+  max(tolerância km, tolerância % do trecho) → alerta **km_sem_jornada** "X km sem jornada
+  entre ... e ...". KM que volta ou que andou mais que 130 km/h no intervalo fica como
+  `hodometro_inconsistente`, sem alerta. Espera o prazo de confirmação + 6 h (mínimo 24 h)
+  depois da segunda leitura, para dar tempo de chegarem jornadas gravadas sem sinal. Só
+  confere leituras a partir de `rastreamento_conferir_km_desde` (data em que a migration foi
+  aplicada), para não alertar o passado sem rastreamento. Histórico em
+  `frota_hodometro_conferencias`.
+- Limitações: precisa de testar o scan com o app fechado em celulares reais (Xiaomi e
+  alguns Samsung podem matar o app mesmo assim; o consumo de bateria precisa ser medido);
+  abastecimento e manutenção só têm data, então a leitura é situada ao meio-dia (ou na hora
+  do lançamento, se lançado no mesmo dia); a conferência diz quantos km e entre quando, mas
+  não por onde.
+
 ## Como aplicar (quando aprovar)
 
 1. **Banco**: rodar as migrations `20261210000001_rastreamento_proprio_posicoes.sql`,
    `20261210000002_rastreamento_atribuicao_veiculo.sql` e
-   `20261210000003_rastreamento_jornadas_concorrentes_avistamentos.sql`, nesta ordem, no SQL editor
+   `20261210000003_rastreamento_jornadas_concorrentes_avistamentos.sql` e
+   `20261210000004_rastreamento_beacon_segundo_plano_hodometro.sql`, nesta ordem, no SQL editor
    (idempotentes). Antes, em homologação se houver. Depois agendar
    `frota_processar_pendentes()` (acima).
 2. **Edge function** `velocidade-rastreador`: publicar a nova versão (só acrescenta a cópia
@@ -320,7 +357,7 @@ Migration `20261210000003_rastreamento_jornadas_concorrentes_avistamentos.sql`.
 - Com beacon, até 2 min de caminhada depois de sair do veículo podem contar como
   dirigindo (tolerância para falhas de leitura do Bluetooth).
 - O plugin nativo `ScannerBeacon` foi escrito sem compilar (não há SDK Android nesta
-  máquina): o primeiro build do APK 1.3 precisa confirmar que compila e um teste em campo
+  máquina): o primeiro build do APK 1.4 precisa confirmar que compila e um teste em campo
   com a tela apagada.
 - O relógio de 30 s (parada, prazo de resposta, encerramento) roda no WebView; com o app
   morto pela economia de bateria, as regras retomam quando o app volta.
@@ -349,6 +386,7 @@ node scripts/test-rastreamento-fila.mjs
 node scripts/test-rastreamento-atribuicao.mjs
 node scripts/test-rastreamento-beacon.mjs
 node scripts/test-rastreamento-avistamentos.mjs
+node scripts/test-rastreamento-km.mjs
 
 # Gateway: CRCs, pacotes oficiais de exemplo GT06/Teltonika, TCP ponta a ponta.
 cd services/tracker-gateway && npm test
