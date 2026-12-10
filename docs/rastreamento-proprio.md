@@ -96,10 +96,137 @@ GT06/J16 na **TCP 5023**; Teltonika Codec 8/8E na **TCP 5027**; saúde em 8080 (
 Teltonika só recebe ACK depois que o banco gravou (o aparelho reenvia se não vier);
 GT06 não tem ACK de posição, então o gateway segura em memória e reenvia se o banco cair.
 
+## Vínculo celular ↔ veículo (carona, estacionado, beacon)
+
+Problema: o GPS é do celular. O motorista estaciona, pega carona com um colega com o
+celular no bolso, e o trajeto do colega viraria KM e infração do veículo parado.
+
+Cada ponto do app sai com uma **atribuição** (`frota_posicoes.atribuicao`):
+
+| atribuição | quando | KM / zonas / infrações |
+|---|---|---|
+| `confirmada` | celular no veículo (dirigindo, check-in, "Sim", beacon presente) | contam |
+| `nao_confirmada` | celular voltou a andar depois de estacionar e ninguém respondeu ainda | gravado, **não** conta até resolver |
+| `pessoal` | motorista fora do veículo (a pé, carona, "Não", beacon longe) | nunca conta |
+
+Pontos `nao_confirmada` seguram o processamento do veículo (KM/zonas vão em ordem) até
+virarem `confirmada`/`pessoal` — pelo app (eventos) ou pelo gestor (alerta). Sem
+resolução em `rastreamento_prazo_confirmacao_h` (padrão 24 h) eles expiram como fora do
+veículo e a fila anda. Pontos antigos (sem a coluna) contam como `confirmada`.
+
+### Regras no app (`src/lib/rastreamento/atribuicao.ts`)
+
+1. **Check-in**: botão "Iniciar jornada · PLACA" (veículo atribuído) ou **ler o QR** colado
+   no veículo (qualquer veículo). Com "Exigir QR Code na saída" ligado, só o QR vale — o
+   servidor também recusa o atalho.
+2. **Estacionado**: sem sair de 50 m por `parada_min` (padrão 5 min) → evento
+   `estacionado`, a vaga é guardada e o trajeto **pausa** (pontos `pessoal`).
+3. **Voltou a andar** (≥ 15 km/h e > 50 m da vaga — a pé não dispara): pergunta
+   **"Você está dirigindo o veículo PLACA?"** na tela e na notificação, com
+   [Sim, continuar] e [Não, estou em outro veículo / a pé].
+   - Sim → o trecho desde o início do movimento vira `confirmada` (de trás para frente).
+   - Não → o trecho vira `pessoal`; o veículo continua na vaga. Não pergunta de novo até
+     o celular voltar para perto (≤ 100 m) da vaga.
+   - Sem resposta em `resposta_min` (padrão 10 min): se estiver a mais de
+     `raio_carona_m` (padrão 300 m) da vaga → **carona presumida** (`pessoal` + alerta);
+     se estiver perto → alerta **sem resposta** ao gestor e o trecho segue esperando.
+4. Botão **"Estou dirigindo"** sempre que não estiver em "dirigindo": volta a contar a
+   partir daquele momento (não confirma o que ficou para trás como pessoal).
+5. **Encerramento automático**: estacionado por `encerrar_parado_h` (padrão 4 h) ou, se
+   houver `fim_turno`, quando o veículo estacionar depois desse horário (nunca no meio de
+   uma condução). Aviso 15 min antes (tela + notificação) e aviso ao reabrir o app.
+6. **Activity Recognition** (Android "está em veículo / a pé"): **pendente**. Não há plugin
+   mantido para Capacitor 6; exigiria plugin Java próprio com a Google Play Services
+   Activity Recognition API e teste em aparelho (não há SDK Android nesta máquina). A
+   velocidade do GPS (≥ 15 km/h = veículo) cumpre o papel por enquanto.
+
+### Beacon Bluetooth (opcional, por veículo)
+
+Cadastro em **Configurações → Rastreadores → Beacons Bluetooth dos veículos**
+(`frota_veiculo_beacons`). Veículo com beacon cadastrado e ativo usa o beacon
+automaticamente — não há chave geral.
+
+- Beacon visto há ≤ 2 min → pontos `confirmada`, sem perguntar. Saindo da vaga com o
+  beacon visto há ≤ 45 s → confirma na hora; entre 45 s e 2 min o trecho fica pendente
+  até o próximo scan.
+- Beacon sumido há > 2 min → `pessoal` (evento `beacon_perdido`), **sem perguntar**.
+  Os até 2 min de tolerância depois de sair do veículo podem contar como dirigindo.
+- Beacon voltou → `confirmado_beacon`, inclusive resolvendo uma pergunta pendente.
+- Beacon sem sinal por 2 h, ou nunca visto com o veículo andando 10 min → volta para a
+  pergunta (camada de software) e manda **um** alerta "beacon sem sinal" ao gestor.
+- Bluetooth desligado/negado no celular → camada de software (pergunta), com aviso no card.
+
+Plugin: `@capacitor-community/bluetooth-le` 6.1 (MIT, compatível com Capacitor 6). Os
+plugins "de beacon" prontos são de Cordova ou estão parados no Capacitor 3; este expõe o
+scan cru (manufacturerData/serviceData), que é o que iBeacon e Eddystone usam. Scan único
+em modo de baixo consumo (o Android ouve ~0,5 s a cada 5 s), reiniciado a cada 10 min.
+
+#### Comprar e instalar o beacon
+
+**Especificação mínima**
+
+- Bluetooth Low Energy **4.0 ou superior**.
+- Formato **Eddystone-UID** (recomendado) e/ou iBeacon. Muitos modelos fazem os dois em
+  "slots"; ative o slot Eddystone-UID. Motivo: com a tela do celular apagada o Android
+  (8.1+) só entrega scans filtrados por serviço, e só o Eddystone tem esse serviço
+  (0xFEAA). iBeacon/MAC funcionam, mas só são vistos com a tela ligada — no resto do
+  tempo o app cai para a pergunta.
+- **Intervalo de anúncio configurável**: use 500 ms–1 s (bom equilíbrio bateria/detecção)
+  e potência média (alcance ~10–20 m — o suficiente para a cabine, sem pegar o celular
+  de quem está a 50 m).
+- Alimentação: pilha **CR2032** (1–2 anos) ou **CR2477** (2–4 anos), ou modelos de
+  **12 V / USB** ligados à tomada do veículo (sem troca de bateria; prefira em máquinas
+  de uso diário).
+- **IP65 ou melhor** para máquinas e caminhões de obra (poeira, lavagem).
+- Precisa de app do fabricante para configurar UUID/namespace, intervalo e potência.
+- Faixa de preço: R$ 30–80 (CR2032) / R$ 60–150 (IP65, 12 V).
+
+**Onde instalar**
+
+- Dentro da cabine, perto do motorista: atrás do painel, sob o banco do motorista ou no
+  console. Evite caixas metálicas fechadas e o assoalho do lado de fora (blindam o sinal).
+- Máquinas: dentro da cabine, fixado com fita dupla-face 3M VHB ou abraçadeira; nunca no
+  compartimento do motor (calor).
+- Um beacon por veículo; não reutilize o mesmo identificador em dois veículos.
+
+**Como cadastrar**
+
+1. No app do fabricante, anote o **namespace (20 hex) e a instância (12 hex)** do
+   Eddystone-UID (ou o UUID + major/minor do iBeacon, ou o MAC). Dica: use o mesmo
+   namespace para a frota toda e mude só a instância por veículo.
+2. Na web: Configurações → Rastreadores → Beacons Bluetooth → veículo, formato,
+   identificação → **Salvar beacon**.
+3. Vale a partir da próxima jornada naquele veículo. No App Motorista o card mostra
+   "Beacon do veículo: visto há X".
+4. Teste: inicie a jornada, afaste-se 30 m a pé por 3 min — o card deve passar a "Longe do
+   veículo"; volte e o status deve voltar sozinho.
+
+### Banco — `20261210000002_rastreamento_atribuicao_veiculo.sql`
+
+- `fleet_config.rastreamento_*`: exigir QR, parada (min), resposta (min), raio de carona
+  (m), encerrar parado (h), fim do turno, prazo para conferir (h).
+- `frota_posicoes.atribuicao`; `frota_rastreamento_sessoes.checkin_metodo` e
+  `encerramento_motivo`.
+- `frota_veiculo_beacons`, `frota_rastreamento_eventos`, `frota_rastreamento_alertas`.
+- `frota_app_enviar_posicoes(p_sessao, p_pontos, p_eventos)` (a versão de 2 parâmetros sai;
+  app antigo **1.2** continua funcionando porque o 3º parâmetro tem padrão).
+- `frota_app_config_rastreamento(vehicle_id)`: parâmetros + placa + beacon (o app guarda
+  para usar offline).
+- `frota_resolver_alerta_rastreamento(alerta, 'confirmada'|'pessoal'|'ciente')`: gestor
+  (admin ou `frota.editar`).
+- `frota_processar_pendentes()`: reprocessa veículos com trechos que expiraram. **Agendar**
+  (pg_cron a cada 15 min, como service role):
+  ```sql
+  select cron.schedule('frota-processar-pendentes', '*/15 * * * *',
+                       $$select public.frota_processar_pendentes()$$);
+  ```
+
 ## Como aplicar (quando aprovar)
 
-1. **Banco**: rodar a migration `20261210000001_rastreamento_proprio_posicoes.sql` no
-   SQL editor (idempotente). Antes, em homologação se houver.
+1. **Banco**: rodar as migrations `20261210000001_rastreamento_proprio_posicoes.sql` e
+   `20261210000002_rastreamento_atribuicao_veiculo.sql`, nesta ordem, no SQL editor
+   (idempotentes). Antes, em homologação se houver. Depois agendar
+   `frota_processar_pendentes()` (acima).
 2. **Edge function** `velocidade-rastreador`: publicar a nova versão (só acrescenta a cópia
    para `frota_posicoes`; se a migration não estiver aplicada, segue funcionando sem a cópia).
 3. **APK**: em uma máquina com Android Studio/SDK:
@@ -137,8 +264,16 @@ GT06 não tem ACK de posição, então o gateway segura em memória e reenvia se
   precisa abrir o app de novo — a jornada retoma sozinha, mas o intervalo fica sem pontos.
 - Se o motorista forçar parada do app ou desligar o GPS, não há como coletar.
 - Rastreamento pelo **navegador** (/app no Chrome) só coleta com a tela aberta.
-- O app começa a jornada pelo veículo atribuído (`vehicles.responsavel_id`). Check-in
-  por QR do veículo ainda não existe no App Motorista (pendência).
+- QR lido **sem rede e sem cache**: a jornada começa sem placa; o servidor confere o
+  veículo quando sincronizar (QR inválido → jornada descartada).
+- Carona presumida é definitiva para o KM: o gestor vê o alerta, mas "conta KM" só existe
+  para "sem resposta" (os pontos de carona já foram processados como fora do veículo).
+- Com beacon, até 2 min de caminhada depois de sair do veículo podem contar como
+  dirigindo (tolerância para falhas de leitura do Bluetooth).
+- iBeacon/MAC só são lidos com a tela ligada (limitação do Android). Use Eddystone-UID.
+- O relógio de 30 s (parada, prazo de resposta, encerramento) roda no WebView; com o app
+  morto pela economia de bateria, as regras retomam quando o app volta.
+- Activity Recognition: pendente (ver acima).
 - Se o login cair (usuário sai do app), a coleta para; os pontos ficam na fila.
 - Velocidade de GPS de celular não é medição aferida: as zonas devem começar em
   `observacao`, como já recomendado no módulo de velocidade.
@@ -154,8 +289,14 @@ GT06 não tem ACK de posição, então o gateway segura em memória e reenvia se
 # troca de responsável offline, zonas/infração com hora do GPS, km, gateway, legado.
 PGLITE_PATH=<...>/node_modules/@electric-sql/pglite/dist/index.js node scripts/test-rastreamento-sql.mjs
 
-# Fila offline do app (Node 22.18+).
+# Atribuição no banco: carona, Sim retroativo, alertas, expiração, QR, beacon.
+PGLITE_PATH=... node scripts/test-rastreamento-atribuicao-sql.mjs
+# (os testes antigos também rodam com a migration nova: COM_ATRIBUICAO=1)
+
+# Fila offline do app (Node 22.18+), máquina de estados e leitura de beacons.
 node scripts/test-rastreamento-fila.mjs
+node scripts/test-rastreamento-atribuicao.mjs
+node scripts/test-rastreamento-beacon.mjs
 
 # Gateway: CRCs, pacotes oficiais de exemplo GT06/Teltonika, TCP ponta a ponta.
 cd services/tracker-gateway && npm test
