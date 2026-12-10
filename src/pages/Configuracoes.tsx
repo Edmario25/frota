@@ -1,9 +1,10 @@
 import { Layout } from "@/components/layout/Layout";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Settings, Car, Satellite } from "lucide-react";
+import { Settings, Car, Satellite, RadioTower } from "lucide-react";
 import { GeneralSettingsTab } from "@/components/configuracoes/GeneralSettingsTab";
 import { FleetParametersTab } from "@/components/configuracoes/FleetParametersTab";
 import { TraccarSettingsTab } from "@/components/configuracoes/TraccarSettingsTab";
+import { RastreadoresSettingsTab } from "@/components/configuracoes/RastreadoresSettingsTab";
 
 // Usuários e acessos ficam em Admin → Controle de Acesso.
 const Configuracoes = () => {
@@ -25,9 +26,13 @@ const Configuracoes = () => {
               <Car className="h-4 w-4" />
               <span>Parâmetros de Frota</span>
             </TabsTrigger>
+            <TabsTrigger value="rastreadores" className="flex items-center gap-2 rounded-lg data-[state=active]:bg-card data-[state=active]:shadow-subtle px-4 py-2.5">
+              <RadioTower className="h-4 w-4" />
+              <span>Rastreadores</span>
+            </TabsTrigger>
             <TabsTrigger value="traccar" className="flex items-center gap-2 rounded-lg data-[state=active]:bg-card data-[state=active]:shadow-subtle px-4 py-2.5">
               <Satellite className="h-4 w-4" />
-              <span>GPS / Traccar</span>
+              <span>GPS / Traccar (legado)</span>
             </TabsTrigger>
           </TabsList>
 
@@ -37,6 +42,10 @@ const Configuracoes = () => {
 
           <TabsContent value="fleet">
             <FleetParametersTab />
+          </TabsContent>
+
+          <TabsContent value="rastreadores">
+            <RastreadoresSettingsTab />
           </TabsContent>
 
           <TabsContent value="traccar">
