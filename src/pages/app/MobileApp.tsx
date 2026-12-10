@@ -20,6 +20,7 @@ import { useToast } from "@/hooks/use-toast";
 import { supabase } from "@/integrations/supabase/client";
 import { playNotifSound } from "@/lib/notifSound";
 import { claimLegacyQueue } from "@/lib/offlineQueue";
+import { prepararRastreamento, liberarRastreamento } from "@/lib/rastreamento/jornada";
 
 type Tab = "home" | "lancar" | "checklist" | "fumaca" | "escala" | "chat" | "perfil";
 type LancarType = "abastecimento" | "manutencao" | "borracharia" | "lavagem" | "multa" | "avaria" | null;
@@ -79,6 +80,17 @@ export default function MobileApp() {
   }, [user?.id, employee?.id, refreshCount]);
 
   const temAcesso = employee?.acesso_app_motorista === true;
+
+  // Rastreamento da jornada: retoma a coleta que estava ativa (app reaberto,
+  // celular reiniciado) e mantém a fila offline sincronizando em qualquer aba.
+  useEffect(() => {
+    if (!user?.id || !temAcesso) return;
+    void prepararRastreamento(user.id);
+  }, [user?.id, temAcesso]);
+
+  useEffect(() => {
+    if (!loadingAuth && !user) void liberarRastreamento();
+  }, [loadingAuth, user]);
 
   // ── Notificação global: toast quando gestor envia msg e motorista não está na aba chat ──
   // FIX: busca o valor inicial de prevNaoLidas ANTES de criar o canal para evitar

@@ -3,6 +3,7 @@ import { useEmployeeVehicle } from "@/hooks/useEmployeeVehicle";
 import { useTraccarVehicleSync } from "@/hooks/useTraccarVehicleSync";
 import { MinhasInfracoesCard } from "@/components/employee/MinhasInfracoesCard";
 import { ManutencaoVeiculoCard } from "@/components/employee/ManutencaoVeiculoCard";
+import { RastreamentoJornadaCard } from "@/components/employee/RastreamentoJornadaCard";
 import { useCurrentEmployee } from "@/hooks/useCurrentEmployee";
 import { useEscalas } from "@/hooks/useEscalas";
 import { useEffect } from "react";
@@ -136,6 +137,11 @@ export function AppHome({ onNavigate }: { onNavigate: (tab: Tab, subType?: strin
         {/* Manutenção e liberação: vem antes do card do veículo porque é o que
             decide se o motorista pode dar a partida. */}
         <ManutencaoVeiculoCard vehicleId={vehicle?.id} placa={vehicle?.placa} />
+
+        {/* Rastreamento pelo GPS do celular: funciona sem sinal e envia depois. */}
+        {!vLoading && (
+          <RastreamentoJornadaCard vehicle={vehicle ? { id: vehicle.id, placa: vehicle.placa } : null} />
+        )}
 
         {/* Veículo card */}
         <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-sm overflow-hidden">
