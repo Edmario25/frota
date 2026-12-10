@@ -2,7 +2,7 @@ import React, { useState, useEffect } from "react";
 import { format } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { Layout } from "@/components/layout/Layout";
-import { TraccarSyncPanel } from "@/components/frota/TraccarSyncPanel";
+import { RastreamentoFrotaPanel } from "@/components/frota/RastreamentoFrotaPanel";
 import { TrajetoVeiculoPanel } from "@/components/frota/TrajetoVeiculoPanel";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -57,6 +57,17 @@ const Frota = () => {
   const [isRentalCompanyModalOpen, setIsRentalCompanyModalOpen] = useState(false);
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
   const [selectedVehicle, setSelectedVehicle] = useState<Vehicle | null>(null);
+  // Veículo aberto no painel de trajeto (escolhido lá ou pelos botões do painel de rastreamento)
+  const [trajetoVeiculo, setTrajetoVeiculo] = useState<string>("");
+  const [trajetoPedido, setTrajetoPedido] = useState(0);
+  const abrirTrajeto = (id: string, ancora: "trajeto-veiculo" | "trajeto-alertas") => {
+    setTrajetoVeiculo(id);
+    setTrajetoPedido((n) => n + 1);
+    // espera o painel carregar o veículo antes de rolar até ele
+    setTimeout(() => {
+      (document.getElementById(ancora) ?? document.getElementById("trajeto-veiculo"))?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, ancora === "trajeto-alertas" ? 600 : 50);
+  };
   const [isQrModalOpen, setIsQrModalOpen] = useState(false);
   const [qrVehicle, setQrVehicle] = useState<Vehicle | null>(null);
   const [isAvariaOpen, setIsAvariaOpen] = useState(false);
@@ -460,21 +471,19 @@ const Frota = () => {
         onSuccess={refetchVehicles}
       />
 
-      {/* Trajeto pelas posições próprias (app, rastreador físico, Traccar legado) */}
-      <TrajetoVeiculoPanel vehicles={(vehicles ?? []).map((v) => ({ id: v.id, placa: v.placa }))} />
+      {/* Situação de cada veículo pelo rastreamento próprio (App Motorista) */}
+      <RastreamentoFrotaPanel
+        vehicles={(vehicles ?? []) as any}
+        onVerTrajeto={(id) => abrirTrajeto(id, "trajeto-veiculo")}
+        onVerAlertas={(id) => abrirTrajeto(id, "trajeto-alertas")}
+      />
 
-      {/* Painel GPS / Traccar */}
-      <TraccarSyncPanel
-        onKmUpdate={(vehicleId, newKm) => {
-          // Atualiza o modal se o veículo sincronizado estiver aberto
-          setSelectedVehicle(prev =>
-            prev?.id === vehicleId
-              ? { ...prev, quilometragem_atual: newKm }
-              : prev
-          );
-          // Recarrega a lista de veículos
-          refetchVehicles();
-        }}
+      {/* Trajeto pelas posições próprias (app, rastreador físico, Traccar legado) */}
+      <TrajetoVeiculoPanel
+        vehicles={(vehicles ?? []).map((v) => ({ id: v.id, placa: v.placa }))}
+        vehicleId={trajetoVeiculo}
+        onVehicleIdChange={setTrajetoVeiculo}
+        abrirHoje={trajetoPedido}
       />
     </Layout>
   );

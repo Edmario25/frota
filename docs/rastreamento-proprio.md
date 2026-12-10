@@ -391,3 +391,16 @@ node scripts/test-rastreamento-km.mjs
 # Gateway: CRCs, pacotes oficiais de exemplo GT06/Teltonika, TCP ponta a ponta.
 cd services/tracker-gateway && npm test
 ```
+
+## Tela "Rastreamento" (Frota)
+
+Substitui a antiga "Sincronização GPS" do Traccar (`TraccarSyncPanel`, que ficou sem uso).
+Para cada veículo ativo mostra: situação (em jornada / estacionado / sem jornada), motorista
+da jornada aberta, última posição e há quanto tempo, aviso quando a jornada está aberta e o
+celular não envia pontos há 30 min ou mais, KM do mês (`frota_km_rastreado`, só confirmado),
+combustível e eficiência do mês, beacon cadastrado e alertas abertos. Os botões levam ao
+painel de trajeto (dia de hoje) e aos trechos para conferir. Nada nessa tela chama o Traccar
+nem altera o cadastro do veículo.
+
+A aba "GPS / Traccar (legado)" de Configurações fica escondida; abre em `/configuracoes?traccar`.
+O código do Traccar (edge functions, `traccar_device_id`) continua no projeto.

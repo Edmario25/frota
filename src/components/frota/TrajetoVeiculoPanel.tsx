@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
 import { Route, CloudOff, ExternalLink, ParkingSquare, AlertTriangle, Check, User, Bluetooth } from "lucide-react";
@@ -84,9 +84,23 @@ function distanciaM(a: Posicao, b: Posicao) {
  * físico ou cópia do Traccar). Trechos coletados sem sinal e enviados depois
  * aparecem tracejados; cada motorista tem uma cor.
  */
-export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; placa: string }[] }) {
-  const [vehicleId, setVehicleId] = useState<string>("");
+interface TrajetoVeiculoPanelProps {
+  vehicles: { id: string; placa: string }[];
+  /** Veículo escolhido de fora (ex.: botão "Ver trajeto" da tela de rastreamento). */
+  vehicleId?: string;
+  onVehicleIdChange?: (id: string) => void;
+  /** Muda a cada pedido de abrir o trajeto: volta o dia para hoje. */
+  abrirHoje?: number;
+}
+
+export function TrajetoVeiculoPanel({ vehicles, vehicleId: vehicleIdExterno, onVehicleIdChange, abrirHoje }: TrajetoVeiculoPanelProps) {
+  const [vehicleIdInterno, setVehicleIdInterno] = useState<string>("");
+  const vehicleId = vehicleIdExterno ?? vehicleIdInterno;
+  const setVehicleId = (id: string) => { setVehicleIdInterno(id); onVehicleIdChange?.(id); };
   const [dia, setDia] = useState(format(new Date(), "yyyy-MM-dd"));
+  useEffect(() => {
+    if (abrirHoje) setDia(format(new Date(), "yyyy-MM-dd"));
+  }, [abrirHoje]);
 
   const { data: posicoes = [], isLoading, error } = useQuery({
     queryKey: ["frota_posicoes", vehicleId, dia],
@@ -265,7 +279,7 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
   const ultimo = posicoes[posicoes.length - 1];
 
   return (
-    <Card className="mt-6">
+    <Card id="trajeto-veiculo" className="mt-6 scroll-mt-4">
       <CardHeader className="pb-3">
         <CardTitle className="text-base flex items-center gap-2">
           <Route className="h-4 w-4" /> Trajeto do veículo
@@ -360,7 +374,7 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
         )}
 
         {vehicleId && alertasAbertos.length > 0 && (
-          <div className="space-y-2">
+          <div id="trajeto-alertas" className="space-y-2 scroll-mt-4">
             <p className="text-sm font-medium flex items-center gap-1.5">
               <AlertTriangle className="h-4 w-4 text-amber-600" /> Trechos para conferir ({alertasAbertos.length})
             </p>
