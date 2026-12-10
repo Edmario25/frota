@@ -144,7 +144,9 @@ CREATE INDEX IF NOT EXISTS idx_frota_avistamentos_veiculo ON public.frota_beacon
 COMMENT ON TABLE public.frota_beacon_avistamentos IS
   'Celular de motorista SEM jornada aberta que detectou o beacon de um veículo. Andando e sem jornada no veículo = alerta "em uso sem jornada".';
 
-CREATE OR REPLACE FUNCTION public.frota_app_registrar_avistamentos(p_avistamentos jsonb)
+-- Núcleo (sem conferência de usuário): usado pelo app logado e pelo envio do
+-- celular com o app fechado (token do aparelho, migration 0004).
+CREATE OR REPLACE FUNCTION public.frota_registrar_avistamentos_de(p_emp uuid, p_avistamentos jsonb)
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -152,8 +154,7 @@ SET search_path = public
 AS $$
 DECLARE
   k_kmh_veiculo constant numeric := 15;
-  v_uid  uuid := auth.uid();
-  v_emp  uuid;
+  v_emp  uuid := p_emp;
   v_nome text;
   v_item jsonb;
   v_av   text;
@@ -167,14 +168,7 @@ DECLARE
   v_desc jsonb  := '[]'::jsonb;
   v_alertas integer := 0;
 BEGIN
-  IF v_uid IS NULL THEN
-    RAISE EXCEPTION 'Sessão expirada: entre novamente no app.' USING ERRCODE = '28000';
-  END IF;
-  SELECT e.id, e.nome INTO v_emp, v_nome FROM public.employees e
-  WHERE e.user_id = v_uid AND e.acesso_app_motorista IS TRUE LIMIT 1;
-  IF v_emp IS NULL THEN
-    RAISE EXCEPTION 'Usuário sem acesso ao App Motorista.' USING ERRCODE = '42501';
-  END IF;
+  SELECT e.nome INTO v_nome FROM public.employees e WHERE e.id = v_emp;
   IF p_avistamentos IS NULL OR jsonb_typeof(p_avistamentos) <> 'array' OR jsonb_array_length(p_avistamentos) > 200 THEN
     RAISE EXCEPTION 'Envie até 200 avistamentos em um array.' USING ERRCODE = '22023';
   END IF;
@@ -238,6 +232,26 @@ BEGIN
   RETURN jsonb_build_object('ok', true, 'aceitos', to_jsonb(v_ok), 'descartados', v_desc, 'alertas', v_alertas);
 END $$;
 
+CREATE OR REPLACE FUNCTION public.frota_app_registrar_avistamentos(p_avistamentos jsonb)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_emp uuid;
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'Sessão expirada: entre novamente no app.' USING ERRCODE = '28000';
+  END IF;
+  SELECT e.id INTO v_emp FROM public.employees e
+  WHERE e.user_id = auth.uid() AND e.acesso_app_motorista IS TRUE LIMIT 1;
+  IF v_emp IS NULL THEN
+    RAISE EXCEPTION 'Usuário sem acesso ao App Motorista.' USING ERRCODE = '42501';
+  END IF;
+  RETURN public.frota_registrar_avistamentos_de(v_emp, p_avistamentos);
+END $$;
+
 -- ─── 3. BEACONS DA FROTA PARA O APP ─────────────────────────────────────────
 -- Sem jornada, o app procura os beacons de todos os veículos para sugerir
 -- "Iniciar jornada neste veículo?" e registrar o avistamento.
@@ -272,6 +286,7 @@ CREATE POLICY frota_avistamentos_select ON public.frota_beacon_avistamentos FOR 
 REVOKE ALL ON public.frota_beacon_avistamentos FROM anon;
 GRANT SELECT ON public.frota_beacon_avistamentos TO authenticated;
 
+REVOKE ALL ON FUNCTION public.frota_registrar_avistamentos_de(uuid, jsonb) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.frota_app_registrar_avistamentos(jsonb) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.frota_app_registrar_avistamentos(jsonb) TO authenticated;
 REVOKE ALL ON FUNCTION public.frota_app_beacons_frota() FROM PUBLIC, anon;

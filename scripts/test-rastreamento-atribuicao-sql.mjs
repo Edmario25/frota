@@ -244,5 +244,88 @@ assert.equal(lista[0].uuid, 'fda50693-a4e2-4fb1-afcf-c6eb07647825')
 await assert.rejects(comoUsuario(U_OUTRO, () => q(`INSERT INTO frota_beacon_avistamentos(avistamento_uid, vehicle_id, visto_em) VALUES ('x', '${VSEM}', now())`)), /permission denied|row-level/)
 console.log('OK 8: beacon de veículo andando sem jornada → 1 alerta (dedupe, parado não alerta); lista de beacons')
 
+// ── 9. Celular com o app fechado: avistamento pelo token do aparelho ────────
+const token = await comoUsuario(U_OUTRO, () => one(`SELECT frota_app_token_avistamentos() t`)).then((x) => x.t)
+assert.match(token, /^[0-9a-f]{64}$/)
+const porToken = (tk, itens) => (async () => {
+  await db.exec(`SELECT set_config('test.uid', '', false); SET ROLE anon;`)
+  try { return (await one(`SELECT frota_app_avistamentos_por_token($1, $2::jsonb) r`, [tk, JSON.stringify(itens)])).r }
+  finally { await db.exec('RESET ROLE;') }
+})()
+r = await porToken(token, [{ uid: 'bg1', vehicle_id: VSEM, t: iso(agora - 30_000), kmh: 3 }])
+assert.deepEqual(r.aceitos, ['bg1'])
+assert.equal((await one(`SELECT employee_id FROM frota_beacon_avistamentos WHERE avistamento_uid = 'bg1'`)).employee_id, OUTRO)
+await assert.rejects(porToken('0'.repeat(64), []), /Token do aparelho inválido/)
+// Sem login, nada além disso: nem o RPC do app logado, nem as tabelas.
+await db.exec(`SET ROLE anon;`)
+await assert.rejects(one(`SELECT frota_app_registrar_avistamentos('[]'::jsonb)`), /permission denied/)
+await assert.rejects(one(`SELECT count(*) FROM frota_app_tokens_avistamento`), /permission denied/)
+await db.exec('RESET ROLE;')
+// Logout revoga; só 3 aparelhos por motorista.
+await comoUsuario(U_OUTRO, () => q(`SELECT frota_app_revogar_token_avistamentos($1)`, [token]))
+await assert.rejects(porToken(token, []), /Token do aparelho inválido/)
+for (let i = 0; i < 4; i++) await comoUsuario(U_OUTRO, () => one(`SELECT frota_app_token_avistamentos() t`))
+assert.equal((await one(`SELECT count(*)::int n FROM frota_app_tokens_avistamento WHERE employee_id = '${OUTRO}' AND revogado_em IS NULL`)).n, 3)
+// Motorista sem acesso ao app: o token para de valer.
+const tk2 = await comoUsuario(U_OUTRO, () => one(`SELECT frota_app_token_avistamentos() t`)).then((x) => x.t)
+await q(`UPDATE employees SET acesso_app_motorista = false WHERE id = '${OUTRO}'`)
+await assert.rejects(porToken(tk2, []), /Token do aparelho inválido/)
+await q(`UPDATE employees SET acesso_app_motorista = true WHERE id = '${OUTRO}'`)
+console.log('OK 9: app fechado envia avistamento com token do aparelho (sem login só isso; logout revoga; máx. 3)')
+
+// ── 10. KM do painel na jornada e conferência de hodômetro ──────────────────
+const VHOD = id(135)
+await q(`INSERT INTO vehicles(id, placa, responsavel_id, quilometragem_atual) VALUES ('${VHOD}', 'HOD0H00', '${MOTORISTA}', 50000)`)
+const H = agora - 10 * 24 * 3600_000                    // 10 dias atrás
+await q(`UPDATE fleet_config SET rastreamento_conferir_km_desde = $1, rastreamento_km_tolerancia_km = 5, rastreamento_km_tolerancia_pct = 10`, [iso(H)])
+// Config do app traz o modo do KM e o KM de referência do veículo.
+let cfgH = await comoUsuario(U_MOT, () => one(`SELECT frota_app_config_rastreamento($1) c`, [VHOD])).then((x) => x.c)
+assert.equal(cfgH.km_painel, 'obrigatorio')
+assert.equal(Number(cfgH.veiculo.km_referencia), 50000)
+// Abastecimento no dia 1 (km 50.000).
+await q(`INSERT INTO vehicle_fuel_logs(vehicle_id, data_abastecimento, km_no_abastecimento, created_at) VALUES ($1, ($2::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date, 50000, $2)`, [VHOD, iso(H + 3600_000)])
+// Jornada no dia 2: KM do painel 50.030 → 50.042, rastreou ~12 km (trecho reto de 12 km).
+const SH = id(173), th = H + 24 * 3600_000
+const reta = Array.from({ length: 25 }, (_, i) => ({ uid: `h${i}`, t: iso(th + i * 30_000), lat: -9.5 + i * 0.0045, lon: -40.5, kmh: 60, atribuicao: 'confirmada' }))
+await comoUsuario(U_MOT, () => enviar({ id: SH, vehicle_id: VHOD, iniciada_em: iso(th - 60_000), km_inicio: 50030 }, reta))
+r = await comoUsuario(U_MOT, () => enviar({ id: SH, vehicle_id: VHOD, iniciada_em: iso(th - 60_000), encerrada_em: iso(th + 13 * 60_000), km_inicio: 1, km_fim: 50042, km_fim_foto: `${U_MOT}/${SH}-fim.jpg` }, []))
+const sh = await one(`SELECT km_inicio::float a, km_fim::float b, km_fim_foto f FROM frota_rastreamento_sessoes WHERE id = $1`, [SH])
+assert.deepEqual([sh.a, sh.b, sh.f], [50030, 50042, `${U_MOT}/${SH}-fim.jpg`], 'primeiro KM vale; foto entra depois')
+await comoUsuario(U_MOT, () => enviar({ id: SH, vehicle_id: VHOD, iniciada_em: iso(th - 60_000), km_fim_foto: '../../etc' }, []))
+assert.equal((await one(`SELECT km_fim_foto f FROM frota_rastreamento_sessoes WHERE id = $1`, [SH])).f, `${U_MOT}/${SH}-fim.jpg`)
+// Checklist no dia 4: km 50.200 (rodou 158 km sem jornada depois da jornada).
+await q(`INSERT INTO inspection_checklists(vehicle_id, data_inspecao, km_atual) VALUES ($1, $2, 50200)`, [VHOD, iso(H + 3 * 24 * 3600_000)])
+// Manutenção no dia 5 com KM menor (digitado errado): inconsistente, sem alerta.
+await q(`INSERT INTO maintenance_records(vehicle_id, data_realizada, quilometragem) VALUES ($1, ($2::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date, 5020)`, [VHOD, iso(H + 4 * 24 * 3600_000)])
+// Leitura de hoje (ainda dentro do prazo de espera): não confere ainda.
+await q(`INSERT INTO inspection_checklists(vehicle_id, data_inspecao, km_atual) VALUES ($1, $2, 50300)`, [VHOD, iso(agora - 3600_000)])
+
+const kmR = Number((await one(`SELECT frota_km_rastreado($1, $2, $3) k`, [VHOD, iso(th - 60_000), iso(th + 13 * 60_000)])).k)
+assert.ok(kmR > 11.5 && kmR < 12.5, `km rastreado ${kmR}`)
+const nAl = Number((await one(`SELECT frota_conferir_hodometro($1) n`, [VHOD])).n)
+assert.equal(nAl, 2, 'antes da jornada (30 km) e depois dela (158 km)')
+const conf = await q(`SELECT fonte_de, fonte_ate, situacao, km_hodometro::float h, km_sem_jornada::float s FROM frota_hodometro_conferencias WHERE vehicle_id = $1 ORDER BY de`, [VHOD])
+assert.deepEqual(conf.map((c) => `${c.fonte_de}>${c.fonte_ate}:${c.situacao}`), [
+  'abastecimento>jornada_inicio:sem_jornada',       // 30 km entre o abastecimento e a jornada
+  'jornada_inicio>jornada_fim:ok',                  // 12 km de painel, 12 rastreados
+  'jornada_fim>checklist:sem_jornada',              // 158 km
+  'checklist>manutencao:hodometro_inconsistente',   // KM voltou
+])
+// 30 km > max(5 km, 10% de 30) e 158 km > max(5, 15,8): dois alertas.
+const al = await q(`SELECT mensagem FROM frota_rastreamento_alertas WHERE tipo = 'km_sem_jornada' AND vehicle_id = $1 ORDER BY de`, [VHOD])
+assert.equal(al.length, 2)
+assert.match(al[1].mensagem, /HOD0H00: 158 km sem jornada entre .* Hodômetro 50042 → 50200 \(158 km\); jornadas e rastreador: 0 km/)
+// Rodar de novo não duplica; antes da data de início, nada é conferido.
+assert.equal(Number((await one(`SELECT frota_conferir_hodometro($1) n`, [VHOD])).n), 0)
+await q(`INSERT INTO vehicle_fuel_logs(vehicle_id, data_abastecimento, km_no_abastecimento, created_at) VALUES ($1, ($2::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date, 40000, $2)`, [VHOD, iso(H - 5 * 24 * 3600_000)])
+assert.equal(Number((await one(`SELECT frota_conferir_hodometro($1) n`, [VHOD])).n), 0)
+// Motorista não roda a conferência nem vê conferência de veículo de outro.
+await assert.rejects(comoUsuario(U_OUTRO, () => q(`SELECT frota_conferir_hodometro()`)), /permission denied/)
+assert.equal((await comoUsuario(U_OUTRO, () => q(`SELECT * FROM frota_hodometro_conferencias WHERE vehicle_id = $1`, [VHOD]))).length, 0)
+assert.equal((await comoUsuario(U_MOT, () => q(`SELECT * FROM frota_hodometro_conferencias WHERE vehicle_id = $1`, [VHOD]))).length, 4)
+cfgH = await comoUsuario(U_MOT, () => one(`SELECT frota_app_config_rastreamento($1) c`, [VHOD])).then((x) => x.c)
+assert.equal(Number(cfgH.veiculo.km_referencia), 50042)
+console.log('OK 10: KM do painel na jornada; conferência de hodômetro alerta km sem jornada (tolerância, inconsistente, sem duplicar)')
+
 await db.close()
 console.log('TODOS OS TESTES DE ATRIBUIÇÃO PASSARAM')

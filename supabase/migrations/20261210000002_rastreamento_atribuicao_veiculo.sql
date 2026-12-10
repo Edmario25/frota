@@ -31,7 +31,15 @@ ALTER TABLE public.fleet_config
   ADD COLUMN IF NOT EXISTS rastreamento_raio_carona_m      integer NOT NULL DEFAULT 300,
   ADD COLUMN IF NOT EXISTS rastreamento_encerrar_parado_h  numeric(4,1) NOT NULL DEFAULT 4,
   ADD COLUMN IF NOT EXISTS rastreamento_fim_turno          time,
-  ADD COLUMN IF NOT EXISTS rastreamento_prazo_confirmacao_h integer NOT NULL DEFAULT 24;
+  ADD COLUMN IF NOT EXISTS rastreamento_prazo_confirmacao_h integer NOT NULL DEFAULT 24,
+  -- KM do painel ao iniciar/encerrar: 'nao', 'opcional' ou 'obrigatorio'.
+  ADD COLUMN IF NOT EXISTS rastreamento_km_painel         text NOT NULL DEFAULT 'obrigatorio',
+  -- Conferência de hodômetro: alerta se o hodômetro andou mais que as jornadas
+  -- além de max(tolerância km, tolerância % do trecho).
+  ADD COLUMN IF NOT EXISTS rastreamento_km_tolerancia_km  numeric(6,1) NOT NULL DEFAULT 5,
+  ADD COLUMN IF NOT EXISTS rastreamento_km_tolerancia_pct numeric(5,1) NOT NULL DEFAULT 10,
+  -- Só confere trechos depois desta data (evita alertas do passado sem rastreamento).
+  ADD COLUMN IF NOT EXISTS rastreamento_conferir_km_desde timestamptz DEFAULT now();
 
 DO $$ BEGIN
   ALTER TABLE public.fleet_config ADD CONSTRAINT fleet_config_rastreamento_faixas CHECK (
@@ -40,6 +48,14 @@ DO $$ BEGIN
     AND rastreamento_raio_carona_m BETWEEN 100 AND 5000
     AND rastreamento_encerrar_parado_h BETWEEN 0.5 AND 24
     AND rastreamento_prazo_confirmacao_h BETWEEN 1 AND 168);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+  ALTER TABLE public.fleet_config ADD CONSTRAINT fleet_config_rastreamento_km CHECK (
+    rastreamento_km_painel IN ('nao', 'opcional', 'obrigatorio')
+    AND rastreamento_km_tolerancia_km BETWEEN 0 AND 1000
+    AND rastreamento_km_tolerancia_pct BETWEEN 0 AND 100);
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
@@ -70,7 +86,12 @@ COMMENT ON COLUMN public.frota_posicoes.atribuicao IS 'confirmada = do veículo 
 
 ALTER TABLE public.frota_rastreamento_sessoes
   ADD COLUMN IF NOT EXISTS checkin_metodo      text NOT NULL DEFAULT 'atribuido',
-  ADD COLUMN IF NOT EXISTS encerramento_motivo text;
+  ADD COLUMN IF NOT EXISTS encerramento_motivo text,
+  -- KM do painel informado pelo motorista (conferência de hodômetro, migration 0004).
+  ADD COLUMN IF NOT EXISTS km_inicio           numeric(10,1),
+  ADD COLUMN IF NOT EXISTS km_fim              numeric(10,1),
+  ADD COLUMN IF NOT EXISTS km_inicio_foto      text,
+  ADD COLUMN IF NOT EXISTS km_fim_foto         text;
 
 DO $$ BEGIN
   ALTER TABLE public.frota_rastreamento_sessoes ADD CONSTRAINT frota_sessoes_checkin_check
@@ -130,7 +151,7 @@ CREATE INDEX IF NOT EXISTS idx_frota_eventos_sessao  ON public.frota_rastreament
 CREATE TABLE IF NOT EXISTS public.frota_rastreamento_alertas (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   tipo          text NOT NULL CHECK (tipo IN ('sem_resposta', 'carona_presumida', 'beacon_sem_sinal',
-                                              'jornada_substituida', 'em_uso_sem_jornada')),
+                                              'jornada_substituida', 'em_uso_sem_jornada', 'km_sem_jornada')),
   vehicle_id    uuid NOT NULL REFERENCES public.vehicles(id) ON DELETE CASCADE,
   employee_id   uuid REFERENCES public.employees(id) ON DELETE SET NULL,
   sessao_id     uuid REFERENCES public.frota_rastreamento_sessoes(id) ON DELETE CASCADE,
@@ -502,6 +523,17 @@ BEGIN
     END IF;
   END IF;
 
+  -- ── KM do painel (primeiro valor recebido vale; foto chega depois, quando subir) ──
+  IF COALESCE(p_sessao->>'km_inicio', p_sessao->>'km_fim', p_sessao->>'km_inicio_foto', p_sessao->>'km_fim_foto') IS NOT NULL THEN
+    UPDATE public.frota_rastreamento_sessoes s
+    SET km_inicio = COALESCE(s.km_inicio, CASE WHEN p_sessao->>'km_inicio' ~ '^[0-9]{1,7}(\.[0-9])?$' THEN (p_sessao->>'km_inicio')::numeric END),
+        km_fim    = COALESCE(s.km_fim,    CASE WHEN p_sessao->>'km_fim'    ~ '^[0-9]{1,7}(\.[0-9])?$' THEN (p_sessao->>'km_fim')::numeric END),
+        km_inicio_foto = COALESCE(s.km_inicio_foto, CASE WHEN p_sessao->>'km_inicio_foto' ~ '^[A-Za-z0-9/_.-]{1,200}$' THEN p_sessao->>'km_inicio_foto' END),
+        km_fim_foto    = COALESCE(s.km_fim_foto,    CASE WHEN p_sessao->>'km_fim_foto'    ~ '^[A-Za-z0-9/_.-]{1,200}$' THEN p_sessao->>'km_fim_foto' END)
+    WHERE s.id = v_sessao_id
+    RETURNING * INTO v_sessao;
+  END IF;
+
   -- ── Pontos ──
   FOR v_item IN
     SELECT value FROM jsonb_array_elements(p_pontos)
@@ -700,7 +732,13 @@ BEGIN
   SELECT * INTO v_cfg FROM public.fleet_config WHERE id = 1;
 
   IF p_vehicle_id IS NOT NULL THEN
-    SELECT jsonb_build_object('id', v.id, 'placa', v.placa, 'responsavel', v.responsavel_id = v_emp)
+    -- km_referencia: maior KM conhecido (cadastro ou jornadas), para o app
+    -- avisar se o motorista digitar um KM menor.
+    SELECT jsonb_build_object('id', v.id, 'placa', v.placa, 'responsavel', v.responsavel_id = v_emp,
+             'km_referencia', GREATEST(
+               NULLIF(to_jsonb(v)->>'quilometragem_atual', '')::numeric,
+               (SELECT max(GREATEST(s.km_inicio, s.km_fim)) FROM public.frota_rastreamento_sessoes s
+                 WHERE s.vehicle_id = v.id)))
     INTO v_veic FROM public.vehicles v WHERE v.id = p_vehicle_id;
     IF v_veic IS NULL THEN
       RAISE EXCEPTION 'Veículo não encontrado.' USING ERRCODE = 'P0002';
@@ -720,6 +758,7 @@ BEGIN
     'raio_carona_m',      COALESCE(v_cfg.rastreamento_raio_carona_m, 300),
     'encerrar_parado_h',  COALESCE(v_cfg.rastreamento_encerrar_parado_h, 4),
     'fim_turno',          to_char(v_cfg.rastreamento_fim_turno, 'HH24:MI'),
+    'km_painel',          COALESCE(v_cfg.rastreamento_km_painel, 'obrigatorio'),
     'veiculo',            v_veic,
     'beacon',             v_bcn
   );

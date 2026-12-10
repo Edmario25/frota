@@ -57,6 +57,15 @@ export async function prepararBanco({ atribuicao = false } = {}) {
                    WHERE v.id = $1 AND e.user_id = auth.uid()) $$;
   CREATE FUNCTION fn_set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at := now(); RETURN NEW; END $$;
   GRANT SELECT ON employees, vehicles TO authenticated;
+  -- Fontes de hodômetro (conferência, migration 0004).
+  CREATE TABLE vehicle_fuel_logs(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), vehicle_id uuid,
+    data_abastecimento date NOT NULL DEFAULT CURRENT_DATE, km_no_abastecimento numeric(10,1), created_at timestamptz DEFAULT now());
+  CREATE TABLE inspection_checklists(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), vehicle_id uuid,
+    data_inspecao timestamptz NOT NULL DEFAULT now(), km_atual integer);
+  CREATE TABLE heavy_vehicle_inspections(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), vehicle_id uuid,
+    data_inspecao timestamptz NOT NULL DEFAULT now(), km_atual integer);
+  CREATE TABLE maintenance_records(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), vehicle_id uuid,
+    data_realizada date, quilometragem integer);
   `)
 
   await db.exec(await mig('20261025000001_velocidade_zonas_rastreador.sql'))
@@ -71,6 +80,8 @@ export async function prepararBanco({ atribuicao = false } = {}) {
     await db.exec(await mig('20261210000002_rastreamento_atribuicao_veiculo.sql'))
     await db.exec(await mig('20261210000003_rastreamento_jornadas_concorrentes_avistamentos.sql'))
     await db.exec(await mig('20261210000003_rastreamento_jornadas_concorrentes_avistamentos.sql'))
+    await db.exec(await mig('20261210000004_rastreamento_beacon_segundo_plano_hodometro.sql'))
+    await db.exec(await mig('20261210000004_rastreamento_beacon_segundo_plano_hodometro.sql'))
   }
 
 
