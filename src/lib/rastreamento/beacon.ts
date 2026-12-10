@@ -8,15 +8,20 @@
  * os plugins "de beacon" prontos são de Cordova ou estão parados no Capacitor 3.
  * Como o resto do app, é alcançado pela ponte global do Capacitor, sem import.
  *
- * Bateria: um único scan contínuo em SCAN_MODE_LOW_POWER (o Android já faz o
- * ciclo: ~0,5 s ouvindo a cada 5 s), reiniciado a cada 10 min porque o Android
- * rebaixa scans longos. O Android limita 5 inícios de scan por 30 s; aqui são
- * bem menos.
+ * Tela apagada: o Android (8.1+) só entrega scans COM FILTRO. O bluetooth-le
+ * só filtra por serviço, o que não serve para iBeacon. Por isso o scan é feito
+ * pelo plugin nativo do próprio APK, `ScannerBeacon`
+ * (android/.../ScannerBeaconPlugin.java), com o filtro de cada formato:
+ *   iBeacon   → manufacturer data Apple 0x004C, 02 15 + UUID [+ major + minor]
+ *   Eddystone → service data 0xFEAA, quadro 00 + namespace + instância
+ *   MAC       → endereço
+ * Assim iBeacon e Eddystone funcionam com a tela apagada e o app em segundo
+ * plano. O bluetooth-le fica para pedir as permissões e como reserva (scan sem
+ * filtro, só com a tela ligada) se o APK não tiver o plugin nativo.
  *
- * Tela apagada: o Android (8.1+) só entrega scans com filtro. O Eddystone
- * anuncia o serviço 0xFEAA, que serve de filtro — por isso é o formato
- * recomendado. iBeacon e MAC não têm filtro possível neste plugin e só são
- * vistos com a tela ligada (aí o app cai para a pergunta ao motorista).
+ * Bateria: um único scan contínuo em SCAN_MODE_LOW_POWER (o Android já faz o
+ * ciclo: ~0,5 s ouvindo a cada 5 s), reiniciado a cada 10 min. O Android
+ * limita 5 inícios de scan por 30 s; aqui são bem menos.
  *
  * As funções de leitura do anúncio são puras e testadas no Node
  * (scripts/test-rastreamento-beacon.mjs).
@@ -31,6 +36,7 @@ export interface BeaconCadastrado {
   minor?: number | null;
   namespace_id?: string | null;
   instance_id?: string | null;
+  /** No iBeacon é opcional: se preenchido, também precisa bater. */
   mac?: string | null;
 }
 
@@ -109,10 +115,58 @@ export function ehOBeacon(r: ResultadoScan, b: BeaconCadastrado): boolean {
     if (!ib || limparHex(ib.uuid) !== limparHex(b.uuid)) return false;
     if (b.major != null && ib.major !== b.major) return false;
     if (b.minor != null && ib.minor !== b.minor) return false;
+    const mac = limparHex(b.mac);
+    if (mac.length === 12 && limparHex(r.device?.deviceId) !== mac) return false;
     return true;
   }
   const ed = lerEddystone(r);
   return !!ed && ed.namespace === limparHex(b.namespace_id) && ed.instance === limparHex(b.instance_id);
+}
+
+/**
+ * Filtro de scan do Android para o beacon (o mesmo que ScannerBeaconPlugin.java
+ * monta): bytes esperados e máscara (0xFF = precisa bater, 0x00 = livre).
+ * Exposto para teste; o nativo recebe só o cadastro.
+ */
+export function filtroScan(b: BeaconCadastrado):
+  | { tipo: "fabricante"; empresa: number; dados: number[]; mascara: number[] }
+  | { tipo: "servico"; servico: string; dados: number[]; mascara: number[] }
+  | { tipo: "endereco"; mac: string }
+  | null {
+  if (b.tipo === "ibeacon") {
+    const u = paraBytes(limparHex(b.uuid));
+    if (!u || u.length !== 16) return null;
+    const dados = [0x02, 0x15, ...u, 0, 0, 0, 0];
+    const mascara = [0xff, 0xff, ...new Array(16).fill(0xff), 0, 0, 0, 0];
+    if (b.major != null) { dados[18] = (b.major >> 8) & 0xff; dados[19] = b.major & 0xff; mascara[18] = mascara[19] = 0xff; }
+    if (b.minor != null) { dados[20] = (b.minor >> 8) & 0xff; dados[21] = b.minor & 0xff; mascara[20] = mascara[21] = 0xff; }
+    return { tipo: "fabricante", empresa: APPLE, dados, mascara };
+  }
+  if (b.tipo === "eddystone") {
+    const ns = paraBytes(limparHex(b.namespace_id)), inst = paraBytes(limparHex(b.instance_id));
+    if (!ns || ns.length !== 10 || !inst || inst.length !== 6) return null;
+    return {
+      tipo: "servico", servico: EDDYSTONE_UUID,
+      dados: [0x00, 0, ...ns, ...inst],
+      mascara: [0xff, 0, ...new Array(16).fill(0xff)],
+    };
+  }
+  const mac = limparHex(b.mac);
+  return mac.length === 12 ? { tipo: "endereco", mac: mac.toUpperCase().match(/.{2}/g)!.join(":") } : null;
+}
+
+/** O anúncio passa no filtro? (o que o Android faz com o filtro nativo) */
+export function passaNoFiltro(r: ResultadoScan, f: NonNullable<ReturnType<typeof filtroScan>>): boolean {
+  const casa = (v: unknown, dados: number[], mascara: number[]) => {
+    const b = paraBytes(v);
+    if (!b || b.length < dados.length) return false;
+    return dados.every((d, i) => (b[i] & mascara[i]) === (d & mascara[i]));
+  };
+  if (f.tipo === "endereco") return limparHex(r.device?.deviceId) === limparHex(f.mac);
+  if (f.tipo === "fabricante") {
+    return Object.entries(r.manufacturerData ?? {}).some(([k, v]) => Number(k) === f.empresa && casa(v, f.dados, f.mascara));
+  }
+  return Object.entries(r.serviceData ?? {}).some(([k, v]) => k.toLowerCase() === f.servico && casa(v, f.dados, f.mascara));
 }
 
 // ─── Scanner (só no APK) ─────────────────────────────────────────────────────
@@ -125,6 +179,20 @@ interface PluginBle {
   requestLEScan(o: { services?: string[]; allowDuplicates?: boolean; scanMode?: number }): Promise<void>;
   stopLEScan(): Promise<void>;
   addListener(evento: string, f: (r: any) => void): Promise<{ remove: () => Promise<void> }>;
+}
+
+interface PluginScannerNativo {
+  iniciar(o: BeaconCadastrado): Promise<void>;
+  parar(): Promise<void>;
+  addListener(evento: string, f: (r: any) => void): Promise<{ remove: () => Promise<void> }>;
+}
+
+function pluginNativo(): PluginScannerNativo | null {
+  const c = (globalThis as any).Capacitor;
+  if (c?.isNativePlatform?.() !== true) return null;
+  // Só existe no APK 1.3+ (registrado no MainActivity).
+  if (c?.isPluginAvailable && !c.isPluginAvailable("ScannerBeacon")) return null;
+  return c?.Plugins?.ScannerBeacon ?? null;
 }
 
 function pluginBle(): PluginBle | null {
@@ -141,6 +209,8 @@ export class ScannerBeacon {
   status: StatusBeacon = "desligado";
   erro: string | null = null;
   private ouvinte: { remove: () => Promise<void> } | null = null;
+  private ouvinteFalha: { remove: () => Promise<void> } | null = null;
+  private nativo: PluginScannerNativo | null = null;
   private relogio: ReturnType<typeof setInterval> | null = null;
   private ultimoAviso = 0;
   private readonly beacon: BeaconCadastrado;
@@ -173,15 +243,28 @@ export class ScannerBeacon {
         this.mudar("indisponivel", "Bluetooth desligado. Ligue para o app reconhecer o veículo.");
         return false;
       }
-      this.ouvinte = await ble.addListener("onScanResult", (r: ResultadoScan) => {
+      const aoResultado = (r: ResultadoScan) => {
         if (!ehOBeacon(r, this.beacon)) return;
         const agora = Date.now();
         if (agora - this.ultimoAviso < AVISO_MIN_MS) return;
         this.ultimoAviso = agora;
         this.aoVer(agora, typeof r.rssi === "number" ? r.rssi : null);
-      });
-      await this.ligarScan(ble);
-      this.relogio = setInterval(() => { void this.reiniciarScan(ble); }, REINICIAR_MS);
+      };
+      this.nativo = pluginNativo();
+      if (this.nativo) {
+        // Scan filtrado no Android: funciona com a tela apagada (iBeacon e Eddystone).
+        const n = this.nativo;
+        this.ouvinte = await n.addListener("beaconVisto", (r: any) =>
+          aoResultado({ device: { deviceId: r?.deviceId }, rssi: r?.rssi, manufacturerData: r?.manufacturerData, serviceData: r?.serviceData }));
+        this.ouvinteFalha = await n.addListener("falhaScan", (r: any) =>
+          this.mudar("indisponivel", `O scan Bluetooth falhou (código ${r?.codigo ?? "?"}).`));
+        await n.iniciar(this.beacon);
+        this.relogio = setInterval(() => { void n.iniciar(this.beacon).catch(() => {}); }, REINICIAR_MS);
+      } else {
+        this.ouvinte = await ble.addListener("onScanResult", aoResultado);
+        await this.ligarScan(ble);
+        this.relogio = setInterval(() => { void this.reiniciarScan(ble); }, REINICIAR_MS);
+      }
       this.mudar("procurando");
       return true;
     } catch (e: any) {
@@ -211,10 +294,13 @@ export class ScannerBeacon {
 
   async parar() {
     if (this.relogio) { clearInterval(this.relogio); this.relogio = null; }
-    const ble = pluginBle();
-    await ble?.stopLEScan().catch(() => {});
+    if (this.nativo) await this.nativo.parar().catch(() => {});
+    else await pluginBle()?.stopLEScan().catch(() => {});
+    this.nativo = null;
     await this.ouvinte?.remove().catch(() => {});
+    await this.ouvinteFalha?.remove().catch(() => {});
     this.ouvinte = null;
+    this.ouvinteFalha = null;
     if (this.status !== "indisponivel") this.mudar("desligado");
   }
 }

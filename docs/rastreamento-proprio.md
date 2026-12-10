@@ -156,30 +156,49 @@ automaticamente — não há chave geral.
   pergunta (camada de software) e manda **um** alerta "beacon sem sinal" ao gestor.
 - Bluetooth desligado/negado no celular → camada de software (pergunta), com aviso no card.
 
-Plugin: `@capacitor-community/bluetooth-le` 6.1 (MIT, compatível com Capacitor 6). Os
-plugins "de beacon" prontos são de Cordova ou estão parados no Capacitor 3; este expõe o
-scan cru (manufacturerData/serviceData), que é o que iBeacon e Eddystone usam. Scan único
-em modo de baixo consumo (o Android ouve ~0,5 s a cada 5 s), reiniciado a cada 10 min.
+Scan com a **tela apagada e o app em segundo plano**: o Android (8.1+) só entrega scans
+com filtro, então o APK traz um plugin nativo próprio, `ScannerBeacon`
+(`capacitor-motorista/android/.../ScannerBeaconPlugin.java`), que monta o filtro no
+Android: iBeacon por *manufacturer data* da Apple (0x004C, prefixo `02 15` + UUID +
+major + minor, com máscara), Eddystone-UID por *service data* 0xFEAA (quadro 00 +
+namespace + instância) e MAC pelo endereço. Modo de baixo consumo (o Android ouve
+~0,5 s a cada 5 s), reiniciado a cada 10 min. O `@capacitor-community/bluetooth-le` 6.1
+(MIT, compatível com Capacitor 6) fica para pedir as permissões e como reserva sem filtro
+(só tela ligada) se o APK não tiver o plugin nativo. O JS confere de novo o anúncio
+(UUID/major/minor e, se cadastrado, o MAC) antes de aceitar.
 
 #### Comprar e instalar o beacon
 
-**Especificação mínima**
+**Formatos aceitos**: **iBeacon** (o mais comum no Mercado Livre, ex.: módulos com chip
+nRF51822) e **Eddystone-UID**. Os dois funcionam com a tela apagada.
 
-- Bluetooth Low Energy **4.0 ou superior**.
-- Formato **Eddystone-UID** (recomendado) e/ou iBeacon. Muitos modelos fazem os dois em
-  "slots"; ative o slot Eddystone-UID. Motivo: com a tela do celular apagada o Android
-  (8.1+) só entrega scans filtrados por serviço, e só o Eddystone tem esse serviço
-  (0xFEAA). iBeacon/MAC funcionam, mas só são vistos com a tela ligada — no resto do
-  tempo o app cai para a pergunta.
-- **Intervalo de anúncio configurável**: use 500 ms–1 s (bom equilíbrio bateria/detecção)
-  e potência média (alcance ~10–20 m — o suficiente para a cabine, sem pegar o celular
-  de quem está a 50 m).
-- Alimentação: pilha **CR2032** (1–2 anos) ou **CR2477** (2–4 anos), ou modelos de
-  **12 V / USB** ligados à tomada do veículo (sem troca de bateria; prefira em máquinas
-  de uso diário).
-- **IP65 ou melhor** para máquinas e caminhões de obra (poeira, lavagem).
-- Precisa de app do fabricante para configurar UUID/namespace, intervalo e potência.
+**Não servem**: etiquetas "localizador" tipo AirTag / Find My / Google Encontre Meu
+Dispositivo (UGREEN, Apple, Samsung SmartTag…). Elas trocam o endereço e o conteúdo do
+anúncio o tempo todo por privacidade e não deixam configurar UUID/major/minor.
+
+**Conferir antes de comprar**
+
+- Bluetooth Low Energy **4.0 ou superior**, anúncio **iBeacon** (ou Eddystone-UID).
+- **App de configuração** do fabricante (ex.: BeaconSET, KBeacon, Feasy Beacon) que
+  permita **trocar UUID, major e minor**, o **intervalo de anúncio** e a **potência**.
+  Sem isso não dá para separar um veículo do outro — pergunte ao vendedor qual app usa.
+- **Bateria**: tipo e duração com o intervalo de 500–1000 ms — **CR2032** (~1–2 anos),
+  **CR2477** (~2–4 anos) ou alimentação **12 V / USB** pela tomada do veículo (sem troca).
+- **Caixa vedada IP65 ou melhor** para máquinas e caminhões de obra (poeira, lavagem).
+  Módulos "pelados" (só a placa) precisam de caixa.
 - Faixa de preço: R$ 30–80 (CR2032) / R$ 60–150 (IP65, 12 V).
+
+**Configurar cada beacon (antes de colar no veículo)**
+
+- **Beacons de fábrica vêm com o mesmo UUID e o mesmo major/minor** (ex.: o UUID
+  `FDA50693-A4E2-4FB1-AFCF-C6EB07647825`, major 10001, minor 19641, comum no nRF51822).
+  Se dois veículos ficarem iguais, o app não sabe qual é qual. Mantenha um UUID para a
+  frota toda e dê a cada beacon um **major/minor único** (ex.: major 1, minor = número
+  do veículo). No Eddystone, mesmo namespace e **instância única**.
+- Intervalo de anúncio **500–1000 ms**; potência média (alcance ~10–20 m: cobre a cabine
+  sem pegar o celular de quem está a 50 m).
+- Troque a senha de configuração padrão do beacon, se o app permitir.
+- Anote UUID, major, minor (e o MAC, opcional) numa etiqueta no próprio beacon.
 
 **Onde instalar**
 
@@ -191,9 +210,8 @@ em modo de baixo consumo (o Android ouve ~0,5 s a cada 5 s), reiniciado a cada 1
 
 **Como cadastrar**
 
-1. No app do fabricante, anote o **namespace (20 hex) e a instância (12 hex)** do
-   Eddystone-UID (ou o UUID + major/minor do iBeacon, ou o MAC). Dica: use o mesmo
-   namespace para a frota toda e mude só a instância por veículo.
+1. Tenha em mãos o **UUID + major + minor** do iBeacon (MAC opcional: amarra também ao
+   aparelho físico) ou o **namespace (20 hex) e a instância (12 hex)** do Eddystone-UID.
 2. Na web: Configurações → Rastreadores → Beacons Bluetooth → veículo, formato,
    identificação → **Salvar beacon**.
 3. Vale a partir da próxima jornada naquele veículo. No App Motorista o card mostra
@@ -270,7 +288,9 @@ em modo de baixo consumo (o Android ouve ~0,5 s a cada 5 s), reiniciado a cada 1
   para "sem resposta" (os pontos de carona já foram processados como fora do veículo).
 - Com beacon, até 2 min de caminhada depois de sair do veículo podem contar como
   dirigindo (tolerância para falhas de leitura do Bluetooth).
-- iBeacon/MAC só são lidos com a tela ligada (limitação do Android). Use Eddystone-UID.
+- O plugin nativo `ScannerBeacon` foi escrito sem compilar (não há SDK Android nesta
+  máquina): o primeiro build do APK 1.3 precisa confirmar que compila e um teste em campo
+  com a tela apagada.
 - O relógio de 30 s (parada, prazo de resposta, encerramento) roda no WebView; com o app
   morto pela economia de bateria, as regras retomam quando o app volta.
 - Activity Recognition: pendente (ver acima).

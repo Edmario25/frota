@@ -52,10 +52,10 @@ const CAMPOS: { campo: keyof ParametrosJornada; rotulo: string; ajuda: string; m
   { campo: "rastreamento_prazo_confirmacao_h", rotulo: "Prazo para conferir trecho (h)", ajuda: "Trecho não confirmado que ninguém resolver sai do KM depois disto.", min: 1, max: 168 },
 ];
 
-const VAZIO = { vehicle_id: "", tipo: "eddystone" as Beacon["tipo"], uuid: "", major: "", minor: "", namespace_id: "", instance_id: "", mac: "", descricao: "" };
+const VAZIO = { vehicle_id: "", tipo: "ibeacon" as Beacon["tipo"], uuid: "", major: "", minor: "", namespace_id: "", instance_id: "", mac: "", descricao: "" };
 
 function identificacao(b: Beacon) {
-  if (b.tipo === "ibeacon") return `${b.uuid}${b.major != null ? ` · ${b.major}` : ""}${b.minor != null ? `/${b.minor}` : ""}`;
+  if (b.tipo === "ibeacon") return `${b.uuid}${b.major != null ? ` · ${b.major}` : ""}${b.minor != null ? `/${b.minor}` : ""}${b.mac ? ` · ${b.mac}` : ""}`;
   if (b.tipo === "eddystone") return `${b.namespace_id} · ${b.instance_id}`;
   return b.mac ?? "";
 }
@@ -112,6 +112,10 @@ export function JornadaAppSettingsCard({ veiculos }: { veiculos: { id: string; p
 
   const salvarBeacon = async () => {
     if (!novo.vehicle_id) { toast.error("Escolha o veículo."); return; }
+    if (novo.tipo === "ibeacon" && (novo.major.trim() === "" || novo.minor.trim() === "")) {
+      toast.error("Informe major e minor: beacons de fábrica vêm com o mesmo UUID, e é o major/minor que separa um veículo do outro.");
+      return;
+    }
     const num = (v: string) => (v.trim() === "" ? null : Number(v));
     const hex = (v: string) => v.replace(/[^0-9a-f]/gi, "").toLowerCase() || null;
     const linha = {
@@ -122,7 +126,7 @@ export function JornadaAppSettingsCard({ veiculos }: { veiculos: { id: string; p
       minor: novo.tipo === "ibeacon" ? num(novo.minor) : null,
       namespace_id: novo.tipo === "eddystone" ? hex(novo.namespace_id) : null,
       instance_id: novo.tipo === "eddystone" ? hex(novo.instance_id) : null,
-      mac: novo.tipo === "mac" ? (hex(novo.mac)?.match(/.{2}/g)?.join(":").toUpperCase() ?? null) : null,
+      mac: novo.tipo !== "eddystone" ? (hex(novo.mac)?.match(/.{2}/g)?.join(":").toUpperCase() ?? null) : null,
       descricao: novo.descricao.trim() || null,
       ativo: true,
     };
@@ -206,8 +210,9 @@ export function JornadaAppSettingsCard({ veiculos }: { veiculos: { id: string; p
           <CardTitle className="flex items-center gap-2"><Bluetooth className="h-5 w-5" /> Beacons Bluetooth dos veículos</CardTitle>
           <CardDescription>
             Opcional. Com um beacon colado no veículo, o app sabe sozinho se o celular está nele: perto do beacon conta,
-            longe por mais de 2 min não conta — sem perguntar. Prefira <b>Eddystone-UID</b>: é o único formato que o Android
-            entrega com a tela apagada. Beacon sem sinal por 2 h volta para a pergunta e gera alerta.
+            longe por mais de 2 min não conta — sem perguntar. Aceita <b>iBeacon</b> (UUID + major + minor, MAC opcional) e
+            <b>Eddystone-UID</b>, os dois com a tela do celular apagada. Cada veículo precisa de major/minor (ou instância)
+            próprio. Beacon sem sinal por 2 h volta para a pergunta e gera alerta.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -224,8 +229,8 @@ export function JornadaAppSettingsCard({ veiculos }: { veiculos: { id: string; p
               <Select value={novo.tipo} onValueChange={(v) => setNovo({ ...novo, tipo: v as Beacon["tipo"] })}>
                 <SelectTrigger className="w-44"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="eddystone">Eddystone-UID</SelectItem>
                   <SelectItem value="ibeacon">iBeacon</SelectItem>
+                  <SelectItem value="eddystone">Eddystone-UID</SelectItem>
                   <SelectItem value="mac">Endereço MAC</SelectItem>
                 </SelectContent>
               </Select>
@@ -235,6 +240,7 @@ export function JornadaAppSettingsCard({ veiculos }: { veiculos: { id: string; p
                 <Input className="w-80" placeholder="UUID fda50693-a4e2-4fb1-afcf-c6eb07647825" value={novo.uuid} onChange={(e) => setNovo({ ...novo, uuid: e.target.value })} />
                 <Input className="w-24" placeholder="Major" inputMode="numeric" value={novo.major} onChange={(e) => setNovo({ ...novo, major: e.target.value })} />
                 <Input className="w-24" placeholder="Minor" inputMode="numeric" value={novo.minor} onChange={(e) => setNovo({ ...novo, minor: e.target.value })} />
+                <Input className="w-48" placeholder="MAC (opcional)" value={novo.mac} onChange={(e) => setNovo({ ...novo, mac: e.target.value })} />
               </>
             )}
             {novo.tipo === "eddystone" && (
