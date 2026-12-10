@@ -1,0 +1,17 @@
+# Exemplo para subir o gateway ao lado do sistema no servidor de produção.
+#   docker compose -f services/tracker-gateway/docker-compose.yml up -d --build
+# As variáveis vêm de um arquivo .env NESTE diretório (fora do git), com:
+#   SUPABASE_URL=https://<projeto>.supabase.co
+#   SUPABASE_SERVICE_ROLE_KEY=<chave service role>
+services:
+  tracker-gateway:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "5023:5023"   # GT06 / J16
+      - "5027:5027"   # Teltonika FMC920 / FMC130
+      - "127.0.0.1:8080:8080"   # saúde: só local
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }

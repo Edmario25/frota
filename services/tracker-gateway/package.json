@@ -1,0 +1,12 @@
+{
+  "name": "apice-tracker-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Gateway TCP próprio para rastreadores GT06 e Teltonika (substitui o Traccar). Grava em frota_posicoes pelo Supabase.",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "start": "node src/index.ts",
+    "test": "node --test --test-timeout=20000 test/"
+  }
+}
