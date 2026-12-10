@@ -5,7 +5,8 @@ import { pathToFileURL } from 'node:url'
 export const id = (n) => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`
 const mig = (f) => readFile(new URL(`../supabase/migrations/${f}`, import.meta.url), 'utf8')
 
-export async function prepararBanco({ atribuicao = false } = {}) {
+// base: só o esquema anterior (sem as migrations do rastreamento), para testar o pacote de deploy.
+export async function prepararBanco({ atribuicao = false, base = false } = {}) {
   const { PGlite } = await import(pathToFileURL(process.env.PGLITE_PATH).href)
   const db = new PGlite()
   const q = async (sql, args = []) => (await db.query(sql, args)).rows
@@ -72,6 +73,7 @@ export async function prepararBanco({ atribuicao = false } = {}) {
   await db.exec(await mig('20261025000002_velocidade_ingestao_rastreador.sql'))
   await db.exec(`CREATE TRIGGER trg_infracao AFTER INSERT ON sms_checkpoint_passagens
     FOR EACH ROW EXECUTE FUNCTION sms_fn_gerar_infracao_velocidade();`)
+  if (base) return { db, q, one, OBRA, MOTORISTA, OUTRO, U_MOT, U_OUTRO, VEIC, VEIC2, VEIC3 }
   await db.exec(await mig('20261210000001_rastreamento_proprio_posicoes.sql'))
   // Idempotente: rodar duas vezes não pode quebrar.
   await db.exec(await mig('20261210000001_rastreamento_proprio_posicoes.sql'))
