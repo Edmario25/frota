@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
-import { Route, CloudOff, ExternalLink } from "lucide-react";
+import { Route, CloudOff, ExternalLink, ParkingSquare, AlertTriangle, Check, User, Bluetooth } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { useToast } from "@/hooks/use-toast";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -19,7 +21,43 @@ interface Posicao {
   atrasado: boolean;
   processamento: string | null;
   sessao_id: string | null;
+  atribuicao: "confirmada" | "nao_confirmada" | "pessoal";
 }
+
+interface EventoJornada {
+  id: number;
+  tipo: string;
+  ocorrido_em: string;
+  latitude: number | null;
+  longitude: number | null;
+  de: string | null;
+  ate: string | null;
+}
+
+interface AlertaJornada {
+  id: string;
+  tipo: "sem_resposta" | "carona_presumida" | "beacon_sem_sinal";
+  mensagem: string;
+  de: string | null;
+  ate: string | null;
+  criado_em: string;
+  resolvido_em: string | null;
+  resolucao: string | null;
+}
+
+const EVENTO: Record<string, string> = {
+  estacionado: "Estacionou",
+  movimento: "Celular voltou a andar (aguardando resposta)",
+  confirmado: "Motorista confirmou que estava dirigindo",
+  confirmado_beacon: "Beacon do veículo detectado — dirigindo",
+  negado: "Motorista disse que NÃO estava no veículo",
+  carona_presumida: "Sem resposta e longe do veículo — carona presumida",
+  sem_resposta: "Sem resposta do motorista",
+  beacon_perdido: "Beacon fora de alcance — motorista saiu do veículo",
+  beacon_sem_sinal: "Beacon sem sinal (bateria?)",
+  encerramento_automatico: "Jornada encerrada automaticamente",
+  retomada_manual: "Motorista tocou em \"Estou dirigindo\"",
+};
 
 const LIMITE = 5000;
 const ORIGEM: Record<Posicao["origem"], string> = {
@@ -53,7 +91,7 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
       const fim = new Date(inicio.getTime() + 24 * 3600_000);
       const { data, error } = await (supabase as any)
         .from("frota_posicoes")
-        .select("id, origem, latitude, longitude, velocidade_kmh, device_time, recebido_em, atrasado, processamento, sessao_id")
+        .select("id, origem, latitude, longitude, velocidade_kmh, device_time, recebido_em, atrasado, processamento, sessao_id, atribuicao")
         .eq("vehicle_id", vehicleId)
         .gte("device_time", inicio.toISOString())
         .lt("device_time", fim.toISOString())
@@ -64,19 +102,86 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
     },
   });
 
+  const intervalo = () => {
+    const inicio = new Date(`${dia}T00:00:00`);
+    return [inicio.toISOString(), new Date(inicio.getTime() + 24 * 3600_000).toISOString()];
+  };
+
+  const { data: eventos = [] } = useQuery({
+    queryKey: ["frota_rastreamento_eventos", vehicleId, dia],
+    enabled: !!vehicleId,
+    queryFn: async () => {
+      const [de, ate] = intervalo();
+      const { data, error } = await (supabase as any)
+        .from("frota_rastreamento_eventos")
+        .select("id, tipo, ocorrido_em, latitude, longitude, de, ate")
+        .eq("vehicle_id", vehicleId)
+        .gte("ocorrido_em", de)
+        .lt("ocorrido_em", ate)
+        .order("ocorrido_em", { ascending: true })
+        .limit(500);
+      if (error) throw error;
+      return (data ?? []) as EventoJornada[];
+    },
+  });
+
+  const { data: alertas = [] } = useQuery({
+    queryKey: ["frota_rastreamento_alertas", vehicleId, dia],
+    enabled: !!vehicleId,
+    queryFn: async () => {
+      const [de, ate] = intervalo();
+      const { data, error } = await (supabase as any)
+        .from("frota_rastreamento_alertas")
+        .select("id, tipo, mensagem, de, ate, criado_em, resolvido_em, resolucao")
+        .eq("vehicle_id", vehicleId)
+        .or(`resolvido_em.is.null,and(criado_em.gte."${de}",criado_em.lt."${ate}")`)
+        .order("criado_em", { ascending: false })
+        .limit(50);
+      if (error) throw error;
+      return (data ?? []) as AlertaJornada[];
+    },
+  });
+
+  const qc = useQueryClient();
+  const { toast } = useToast();
+  const resolver = useMutation({
+    mutationFn: async ({ id, resolucao }: { id: string; resolucao: "confirmada" | "pessoal" | "ciente" }) => {
+      const { data, error } = await (supabase as any).rpc("frota_resolver_alerta_rastreamento", {
+        p_alerta_id: id, p_resolucao: resolucao,
+      });
+      if (error) throw error;
+      return data;
+    },
+    onSuccess: (_d, v) => {
+      qc.invalidateQueries({ queryKey: ["frota_rastreamento_alertas", vehicleId] });
+      qc.invalidateQueries({ queryKey: ["frota_posicoes", vehicleId] });
+      toast({
+        title: "Alerta resolvido",
+        description: v.resolucao === "confirmada"
+          ? "O trecho passa a contar para o veículo (KM, zonas e infrações)."
+          : v.resolucao === "pessoal" ? "O trecho fica fora do veículo." : "Marcado como ciente.",
+      });
+    },
+    onError: (e: any) => toast({ title: "Não foi possível resolver", description: e?.message ?? String(e), variant: "destructive" }),
+  });
+
   const resumo = useMemo(() => {
     if (posicoes.length === 0) return null;
     let metros = 0;
+    let foraVeiculo = 0;
     for (let i = 1; i < posicoes.length; i++) {
+      // KM do veículo só conta trechos confirmados (celular no veículo).
+      if (posicoes[i].atribuicao !== "confirmada" || posicoes[i - 1].atribuicao !== "confirmada") continue;
       const d = distanciaM(posicoes[i - 1], posicoes[i]);
       const dt = (Date.parse(posicoes[i].device_time) - Date.parse(posicoes[i - 1].device_time)) / 1000;
       if (dt > 0 && (d / dt) * 3.6 <= 200) metros += d;
     }
+    for (const p of posicoes) if (p.atribuicao !== "confirmada") foraVeiculo++;
     const atrasados = posicoes.filter((p) => p.atrasado).length;
-    const maxKmh = Math.max(0, ...posicoes.map((p) => Number(p.velocidade_kmh ?? 0)));
+    const maxKmh = Math.max(0, ...posicoes.filter((p) => p.atribuicao === "confirmada").map((p) => Number(p.velocidade_kmh ?? 0)));
     const origens = [...new Set(posicoes.map((p) => p.origem))];
     const maiorAtraso = Math.max(0, ...posicoes.map((p) => Date.parse(p.recebido_em) - Date.parse(p.device_time)));
-    return { km: metros / 1000, atrasados, maxKmh, origens, maiorAtrasoH: maiorAtraso / 3600_000 };
+    return { km: metros / 1000, atrasados, maxKmh, origens, maiorAtrasoH: maiorAtraso / 3600_000, foraVeiculo };
   }, [posicoes]);
 
   // Projeção simples (equirretangular) para desenhar o trajeto em SVG.
@@ -95,18 +200,24 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
     // Cada trecho p[i-1]→p[i] herda a marca de p[i]; trechos seguidos com a
     // mesma marca viram um único traço.
     const xy = (p: Posicao) => pt(p).map((n) => n.toFixed(1)).join(" ");
-    const segmentos: { d: string; atrasado: boolean }[] = [];
+    // Cinza: celular fora do veículo ou trecho ainda não confirmado.
+    const segmentos: { d: string; atrasado: boolean; cinza: boolean }[] = [];
     for (let i = 1; i < posicoes.length; i++) {
       const atrasado = posicoes[i].atrasado;
+      const cinza = posicoes[i].atribuicao !== "confirmada";
       const ultimo = segmentos[segmentos.length - 1];
-      if (ultimo && ultimo.atrasado === atrasado) ultimo.d += ` L${xy(posicoes[i])}`;
-      else segmentos.push({ d: `M${xy(posicoes[i - 1])} L${xy(posicoes[i])}`, atrasado });
+      if (ultimo && ultimo.atrasado === atrasado && ultimo.cinza === cinza) ultimo.d += ` L${xy(posicoes[i])}`;
+      else segmentos.push({ d: `M${xy(posicoes[i - 1])} L${xy(posicoes[i])}`, atrasado, cinza });
     }
     const [x0, y0] = pt(posicoes[0]);
     const [x1, y1] = pt(posicoes[posicoes.length - 1]);
-    return { segmentos, inicio: [x0, y0], fim: [x1, y1] };
-  }, [posicoes]);
+    const vagas = eventos
+      .filter((e) => e.tipo === "estacionado" && e.latitude != null && e.longitude != null)
+      .map((e) => ({ id: e.id, xy: pt({ latitude: e.latitude!, longitude: e.longitude! } as Posicao) }));
+    return { segmentos, inicio: [x0, y0], fim: [x1, y1], vagas };
+  }, [posicoes, eventos]);
 
+  const alertasAbertos = alertas.filter((a) => !a.resolvido_em);
   const ultimo = posicoes[posicoes.length - 1];
 
   return (
@@ -142,6 +253,12 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
               <Badge variant="secondary">~{resumo!.km.toFixed(1)} km</Badge>
               <Badge variant="secondary">máx. {resumo!.maxKmh.toFixed(0)} km/h</Badge>
               {resumo!.origens.map((o) => <Badge key={o} variant="outline">{ORIGEM[o]}</Badge>)}
+              {resumo!.foraVeiculo > 0 && (
+                <Badge className="bg-slate-200 text-slate-700 hover:bg-slate-200 gap-1">
+                  <User className="h-3 w-3" />
+                  {resumo!.foraVeiculo} pontos fora do veículo ou sem confirmação (não contam KM)
+                </Badge>
+              )}
               {resumo!.atrasados > 0 && (
                 <Badge className="bg-orange-100 text-orange-800 hover:bg-orange-100 gap-1">
                   <CloudOff className="h-3 w-3" />
@@ -154,8 +271,14 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
               <svg viewBox="0 0 600 320" className="w-full max-w-3xl rounded-lg border bg-muted/30" role="img" aria-label="Trajeto do veículo">
                 {desenho.segmentos.map((s, i) => (
                   <path key={i} d={s.d} fill="none"
-                    stroke={s.atrasado ? "#ea580c" : "#2563eb"} strokeWidth={2.5}
-                    strokeDasharray={s.atrasado ? "6 4" : undefined} strokeLinejoin="round" strokeLinecap="round" />
+                    stroke={s.cinza ? "#9ca3af" : s.atrasado ? "#ea580c" : "#2563eb"} strokeWidth={s.cinza ? 2 : 2.5}
+                    strokeDasharray={s.atrasado ? "6 4" : s.cinza ? "2 3" : undefined} strokeLinejoin="round" strokeLinecap="round" />
+                ))}
+                {desenho.vagas.map((v) => (
+                  <g key={v.id}>
+                    <rect x={v.xy[0] - 6} y={v.xy[1] - 6} width={12} height={12} rx={2} fill="#1e3a8a" />
+                    <text x={v.xy[0]} y={v.xy[1] + 4} textAnchor="middle" fontSize="10" fontWeight="700" fill="#fff">P</text>
+                  </g>
                 ))}
                 <circle cx={desenho.inicio[0]} cy={desenho.inicio[1]} r={5} fill="#16a34a" />
                 <circle cx={desenho.fim[0]} cy={desenho.fim[1]} r={5} fill="#dc2626" />
@@ -165,6 +288,8 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
             <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
               <span className="flex items-center gap-1"><span className="inline-block w-5 border-t-2 border-blue-600" /> recebido na hora</span>
               <span className="flex items-center gap-1"><span className="inline-block w-5 border-t-2 border-dashed border-orange-600" /> coletado sem sinal (enviado depois)</span>
+              <span className="flex items-center gap-1"><span className="inline-block w-5 border-t-2 border-dotted border-gray-400" /> fora do veículo / sem confirmação</span>
+              <span className="flex items-center gap-1"><span className="inline-flex h-3 w-3 items-center justify-center rounded-sm bg-blue-900 text-[8px] font-bold text-white">P</span> estacionado</span>
               <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-green-600" /> início</span>
               <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-red-600" /> fim</span>
               {ultimo && (
@@ -178,6 +303,60 @@ export function TrajetoVeiculoPanel({ vehicles }: { vehicles: { id: string; plac
               )}
             </div>
           </>
+        )}
+
+        {vehicleId && alertasAbertos.length > 0 && (
+          <div className="space-y-2">
+            <p className="text-sm font-medium flex items-center gap-1.5">
+              <AlertTriangle className="h-4 w-4 text-amber-600" /> Trechos para conferir ({alertasAbertos.length})
+            </p>
+            {alertasAbertos.map((a) => (
+              <div key={a.id} className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm dark:bg-amber-950/20">
+                <p className="flex items-start gap-1.5">
+                  {a.tipo === "beacon_sem_sinal" ? <Bluetooth className="h-4 w-4 mt-0.5 flex-shrink-0" /> : <AlertTriangle className="h-4 w-4 mt-0.5 flex-shrink-0 text-amber-600" />}
+                  <span>{a.mensagem}</span>
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {format(new Date(a.criado_em), "dd/MM HH:mm")}
+                  {a.de && a.ate ? ` · trecho ${format(new Date(a.de), "HH:mm")}–${format(new Date(a.ate), "HH:mm")}` : ""}
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {a.tipo === "sem_resposta" && (
+                    <>
+                      <Button size="sm" variant="outline" disabled={resolver.isPending}
+                        onClick={() => resolver.mutate({ id: a.id, resolucao: "confirmada" })}>
+                        <Check className="h-3.5 w-3.5 mr-1" /> Estava dirigindo (conta KM)
+                      </Button>
+                      <Button size="sm" variant="outline" disabled={resolver.isPending}
+                        onClick={() => resolver.mutate({ id: a.id, resolucao: "pessoal" })}>
+                        <User className="h-3.5 w-3.5 mr-1" /> Não estava no veículo
+                      </Button>
+                    </>
+                  )}
+                  <Button size="sm" variant="ghost" disabled={resolver.isPending}
+                    onClick={() => resolver.mutate({ id: a.id, resolucao: "ciente" })}>
+                    Ciente
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {vehicleId && eventos.length > 0 && (
+          <details className="text-sm">
+            <summary className="cursor-pointer font-medium flex items-center gap-1.5">
+              <ParkingSquare className="h-4 w-4" /> Paradas e vínculo do motorista ({eventos.length})
+            </summary>
+            <ul className="mt-2 space-y-1 text-xs text-muted-foreground">
+              {eventos.map((e) => (
+                <li key={e.id} className="flex gap-2">
+                  <span className="font-mono">{format(new Date(e.ocorrido_em), "HH:mm")}</span>
+                  <span>{EVENTO[e.tipo] ?? e.tipo}</span>
+                </li>
+              ))}
+            </ul>
+          </details>
         )}
       </CardContent>
     </Card>

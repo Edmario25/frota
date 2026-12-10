@@ -12,6 +12,7 @@ import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { supabase } from "@/integrations/supabase/client";
+import { JornadaAppSettingsCard } from "./JornadaAppSettingsCard";
 
 interface Rastreador {
   id: string;
@@ -191,6 +192,8 @@ export function RastreadoresSettingsTab() {
           )}
         </CardContent>
       </Card>
+
+      <JornadaAppSettingsCard veiculos={veiculos as { id: string; placa: string }[]} />
     </div>
   );
 }
