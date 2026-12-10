@@ -19,8 +19,9 @@ const ponto = (i, sessao_id = 's1', ms = relogio - 3600_000 + i * 15_000) => ({
 // Servidor simulado: guarda uids, dedupe, pode estar fora do ar.
 function servidor() {
   const s = { recebidos: new Set(), chamadas: [], foraDoAr: false, recusar: new Set(), definitivo: new Set() }
-  s.enviar = async (sess, pts) => {
-    s.chamadas.push({ sessao: sess, n: pts.length, encerrada: sess.encerrada_em })
+  s.eventos = []
+  s.enviar = async (sess, pts, evs = []) => {
+    s.chamadas.push({ sessao: sess, n: pts.length, ne: evs.length, encerrada: sess.encerrada_em, pontos: pts })
     if (s.foraDoAr) throw new Error('Failed to fetch')
     if (s.definitivo.has(sess.id)) throw new ErroDefinitivo('Este veículo não está vinculado a você.')
     const r = { aceitos: [], duplicados: [], descartados: [] }
@@ -28,6 +29,12 @@ function servidor() {
       if (s.recusar.has(p.uid)) r.descartados.push({ uid: p.uid, motivo: 'precisao_ruim' })
       else if (s.recebidos.has(p.uid)) r.duplicados.push(p.uid)
       else { s.recebidos.add(p.uid); r.aceitos.push(p.uid) }
+    }
+    r.eventosAceitos = []
+    r.eventosDescartados = []
+    for (const e of evs) {
+      if (e.tipo === 'invalido') r.eventosDescartados.push({ uid: e.uid, motivo: 'evento_invalido' })
+      else { s.eventos.push(e); r.eventosAceitos.push(e.uid) }
     }
     return r
   }
@@ -144,6 +151,44 @@ function servidor() {
   assert.equal(deveGuardar(base, { ...base, ms: 20000, precisao: 300 }), false, 'precisão ruim')
   assert.equal(deveGuardar(base, { ...base, ms: -1 }), false, 'relógio voltou')
   console.log('OK 7: filtro de coleta (5 s/50 m em movimento, 15 s parado, precisão)')
+}
+
+// ── 8. Atribuição e eventos: reatribui a fila local, eventos depois dos pontos ──
+{
+  const a = new ArmazemMemoria(), srv = servidor(), sync = new Sincronizador(a, srv.enviar, { agora })
+  await a.salvarSessao({ ...sessao('s1'), checkin: 'qr' })
+  for (let i = 0; i < 6; i++) await a.adicionarPonto({ ...ponto(i), atribuicao: i < 2 ? undefined : 'nao_confirmada' })
+  const base = relogio - 3600_000
+  // "Sim" cobre os pontos 2..4; o 5 é de depois da resposta (não muda).
+  assert.equal(await a.reatribuirPontos('s1', base + 2 * 15_000, base + 4 * 15_000, 'confirmada'), 3)
+  assert.equal(await a.reatribuirPontos('outra', 0, Infinity, 'pessoal'), 0)
+  const ev = (uid, tipo, ms) => ({ uid, sessao_id: 's1', ms, tipo, t: new Date(ms).toISOString(), de: null, ate: null, lat: null, lon: null })
+  await a.adicionarEvento(ev('e2', 'confirmado', base + 70_000))
+  await a.adicionarEvento(ev('e1', 'movimento', base + 20_000))
+  await a.adicionarEvento(ev('e3', 'invalido', base + 80_000))
+  srv.foraDoAr = true
+  await sync.sincronizar()
+  assert.equal(await a.contarEventosDaSessao('s1'), 3, 'sem rede os eventos ficam')
+  srv.foraDoAr = false
+  await sync.sincronizar({ forcar: true })
+  const comPontos = srv.chamadas.filter((c) => c.n > 0)
+  const comEventos = srv.chamadas.filter((c) => c.ne > 0)
+  assert.equal(comPontos.at(-1).sessao.checkin, 'qr', 'check-in vai no payload')
+  assert.deepEqual(comPontos.at(-1).pontos.map((p) => p.atribuicao),
+    ['confirmada', 'confirmada', 'confirmada', 'confirmada', 'confirmada', 'nao_confirmada'])
+  assert.ok(srv.chamadas.indexOf(comEventos[0]) > srv.chamadas.indexOf(comPontos.at(-1)), 'eventos depois dos pontos')
+  assert.deepEqual(srv.eventos.map((e) => e.uid), ['e1', 'e2'], 'mais antigos primeiro')
+  assert.equal(await a.contarEventosDaSessao('s1'), 0, 'descartado também sai')
+  // Encerrada com evento pendente: só avisa o fim depois de enviar o evento.
+  await a.salvarSessao({ ...(await a.obterSessao('s1')), encerrada_em: new Date(relogio).toISOString(), encerramento_motivo: 'parado' })
+  await a.adicionarEvento(ev('e4', 'encerramento_automatico', relogio))
+  await sync.sincronizar({ forcar: true })
+  const ultima = srv.chamadas.at(-1)
+  assert.equal(ultima.ne, 0)
+  assert.equal(ultima.sessao.encerramento_motivo, 'parado')
+  assert.equal(srv.eventos.at(-1).uid, 'e4')
+  assert.equal((await a.listarSessoes()).length, 0)
+  console.log('OK 8: reatribui só os não confirmados; eventos depois dos pontos; fecha após eventos')
 }
 
 console.log('TODOS OS TESTES DA FILA PASSARAM')

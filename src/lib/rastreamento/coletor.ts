@@ -51,7 +51,7 @@ export function ehAppNativo(): boolean {
 }
 
 const plugins = new Map<string, unknown>();
-function plugin<T>(nome: string): T | null {
+export function plugin<T>(nome: string): T | null {
   if (!ehAppNativo()) return null;
   if (!plugins.has(nome)) {
     const c = cap();

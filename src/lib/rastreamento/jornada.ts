@@ -8,11 +8,29 @@
 import { supabase } from "@/integrations/supabase/client";
 import { armazemRastreamento } from "./armazemIndexedDb";
 import {
-  iniciarColeta, pararColeta, modoColeta, pedirPermissaoNotificacao, type ModoColeta,
+  iniciarColeta, pararColeta, modoColeta, pedirPermissaoNotificacao, plugin, type ModoColeta,
 } from "./coletor";
 import {
   deveGuardar, ErroDefinitivo, Sincronizador, type Leitura, type EnviarLote, type SessaoFila,
 } from "./fila";
+import {
+  CONFIG_PADRAO, novoContexto, processarLeitura, processarTick, responder, beaconVisto,
+  retomarManual, descreverEstado,
+  type Acao, type ConfigAtribuicao, type ContextoAtribuicao, type EstadoAtribuicao, type MotivoEncerramento,
+} from "./atribuicao";
+import { ScannerBeacon, type BeaconCadastrado, type StatusBeacon } from "./beacon";
+
+/** Parâmetros da frota + veículo + beacon (RPC frota_app_config_rastreamento). */
+export interface ConfigRastreamento {
+  exigir_qr: boolean;
+  parada_min: number;
+  resposta_min: number;
+  raio_carona_m: number;
+  encerrar_parado_h: number;
+  fim_turno: string | null;
+  veiculo: { id: string; placa: string | null; responsavel: boolean } | null;
+  beacon: BeaconCadastrado | null;
+}
 
 export interface EstadoJornada {
   carregado: boolean;
@@ -25,6 +43,18 @@ export interface EstadoJornada {
   erroEnvio: string | null;
   erroGps: string | null;
   leiturasSimuladas: number;
+  /** Vínculo celular ↔ veículo da jornada ativa. */
+  atribuicao: EstadoAtribuicao | null;
+  descricaoAtribuicao: string | null;
+  /** Pergunta "Você está dirigindo?" aberta. */
+  pergunta: { placa: string | null; desde: number } | null;
+  avisoEncerramento: { motivo: MotivoEncerramento; em: number } | null;
+  /** Jornada anterior encerrada sozinha (para avisar ao abrir o app). */
+  encerradaAutomaticamente: MotivoEncerramento | null;
+  beacon: StatusBeacon | "sem_beacon";
+  beaconErro: string | null;
+  beaconVistoEm: number | null;
+  exigirQr: boolean;
 }
 
 const INTERVALO_SYNC_MS = 30_000;
@@ -41,6 +71,15 @@ let estado: EstadoJornada = {
   erroEnvio: null,
   erroGps: null,
   leiturasSimuladas: 0,
+  atribuicao: null,
+  descricaoAtribuicao: null,
+  pergunta: null,
+  avisoEncerramento: null,
+  encerradaAutomaticamente: null,
+  beacon: "sem_beacon",
+  beaconErro: null,
+  beaconVistoEm: null,
+  exigirQr: false,
 };
 const ouvintes = new Set<() => void>();
 
@@ -57,10 +96,11 @@ export function assinar(f: () => void) {
 
 // ─── Envio ───────────────────────────────────────────────────────────────────
 
-const enviar: EnviarLote = async (sessao, pontos) => {
+const enviar: EnviarLote = async (sessao, pontos, eventos = []) => {
   const { data, error } = await (supabase as any).rpc("frota_app_enviar_posicoes", {
     p_sessao: sessao,
     p_pontos: pontos,
+    p_eventos: eventos,
   });
   if (error) {
     // 42501: veículo não vinculado / jornada de outro motorista — tentar de novo não muda.
@@ -71,8 +111,62 @@ const enviar: EnviarLote = async (sessao, pontos) => {
     aceitos: data?.aceitos ?? [],
     duplicados: data?.duplicados ?? [],
     descartados: data?.descartados ?? [],
+    eventosAceitos: data?.eventos_aceitos ?? [],
+    eventosDescartados: data?.eventos_descartados ?? [],
   };
 };
+
+// ─── Parâmetros (guardados para funcionar offline) ───────────────────────────
+
+const chaveConfig = (vehicleId: string | null) => `rastreamento_config:${vehicleId ?? "geral"}`;
+
+function configGuardada(vehicleId: string | null): ConfigRastreamento | null {
+  try {
+    const v = localStorage.getItem(chaveConfig(vehicleId)) ?? localStorage.getItem(chaveConfig(null));
+    return v ? (JSON.parse(v) as ConfigRastreamento) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Busca parâmetros da frota, placa e beacon do veículo. Sem rede, devolve o
+ * que foi guardado da última vez (ou null). `P0002` = QR de veículo inexistente.
+ */
+export async function buscarConfigRastreamento(vehicleId: string | null = null): Promise<ConfigRastreamento | null> {
+  const consulta = (supabase as any).rpc("frota_app_config_rastreamento", { p_vehicle_id: vehicleId });
+  const limite = new Promise<{ data: null; error: { message: string; code?: string } }>((r) =>
+    setTimeout(() => r({ data: null, error: { message: "tempo esgotado" } }), 8000));
+  try {
+    const { data, error } = await Promise.race([consulta, limite]);
+    if (error) {
+      if (error.code === "P0002") throw new Error("Este QR não é de um veículo cadastrado.");
+      return configGuardada(vehicleId);
+    }
+    const cfg = data as ConfigRastreamento;
+    localStorage.setItem(chaveConfig(vehicleId), JSON.stringify(cfg));
+    if (vehicleId) {
+      const { veiculo: _v, beacon: _b, ...geral } = cfg;
+      localStorage.setItem(chaveConfig(null), JSON.stringify({ ...geral, veiculo: null, beacon: null }));
+    }
+    atualizar({ exigirQr: !!cfg.exigir_qr });
+    return cfg;
+  } catch (e) {
+    if (e instanceof Error && /QR/.test(e.message)) throw e;
+    return configGuardada(vehicleId);
+  }
+}
+
+function configAtribuicao(cfg: ConfigRastreamento | null, beaconAtivo: boolean): ConfigAtribuicao {
+  return {
+    parada_min: cfg?.parada_min ?? CONFIG_PADRAO.parada_min,
+    resposta_min: cfg?.resposta_min ?? CONFIG_PADRAO.resposta_min,
+    raio_carona_m: cfg?.raio_carona_m ?? CONFIG_PADRAO.raio_carona_m,
+    encerrar_parado_h: cfg?.encerrar_parado_h ?? CONFIG_PADRAO.encerrar_parado_h,
+    fim_turno: cfg?.fim_turno ?? null,
+    beacon: beaconAtivo,
+  };
+}
 
 const armazem = armazemRastreamento();
 const sincronizador = new Sincronizador(armazem, enviar);
@@ -103,13 +197,227 @@ export async function sincronizarAgora(forcar = false) {
 
 let ultimaGuardada: Leitura | null = null;
 
+// ─── Vínculo celular ↔ veículo ───────────────────────────────────────────────
+
+const chaveAtrib = (sessaoId: string) => `rastreamento_atrib:${sessaoId}`;
+const chaveAtribCfg = (sessaoId: string) => `rastreamento_atrib_cfg:${sessaoId}`;
+const INTERVALO_TICK_MS = 30_000;
+const ID_NOTIF_PERGUNTA = 910_001;
+const ID_NOTIF_AVISO = 910_002;
+const TIPO_ACAO_PERGUNTA = "RASTREAMENTO_PERGUNTA";
+
+let ctxAtrib: ContextoAtribuicao | null = null;
+let cfgJornada: ConfigRastreamento | null = null;
+let scanner: ScannerBeacon | null = null;
+let relogioTick: ReturnType<typeof setInterval> | null = null;
+/** Operações na fila do aparelho em ordem (ponto, reatribuição, evento). */
+let cadeia: Promise<unknown> = Promise.resolve();
+const emOrdem = (f: () => Promise<unknown>) => { cadeia = cadeia.then(f).catch(() => {}); return cadeia; };
+
+function cfgAtual(): ConfigAtribuicao {
+  return configAtribuicao(cfgJornada, !!cfgJornada?.beacon && scanner?.status === "procurando");
+}
+
+function guardarCtx() {
+  const s = estado.ativa;
+  if (!s || !ctxAtrib) return;
+  try { localStorage.setItem(chaveAtrib(s.id), JSON.stringify(ctxAtrib)); } catch { /* cheio: segue em memória */ }
+}
+
+function publicarAtrib() {
+  if (!ctxAtrib) {
+    atualizar({ atribuicao: null, descricaoAtribuicao: null, pergunta: null });
+    return;
+  }
+  atualizar({
+    atribuicao: ctxAtrib.estado,
+    descricaoAtribuicao: descreverEstado(ctxAtrib, cfgAtual(), Date.now()),
+    pergunta: ctxAtrib.perguntaAberta && estado.ativa
+      ? { placa: estado.ativa.placa ?? null, desde: ctxAtrib.trechoDesde ?? Date.now() }
+      : null,
+    beaconVistoEm: ctxAtrib.beaconVistoEm,
+  });
+}
+
+function notificacoes(): any | null {
+  return plugin<any>("LocalNotifications");
+}
+
+let acoesRegistradas = false;
+async function registrarAcoesNotificacao() {
+  const n = notificacoes();
+  if (!n || acoesRegistradas) return;
+  acoesRegistradas = true;
+  try {
+    await n.registerActionTypes({
+      types: [{
+        id: TIPO_ACAO_PERGUNTA,
+        actions: [
+          { id: "sim", title: "Sim, continuar" },
+          { id: "nao", title: "Não, estou em outro veículo / a pé" },
+        ],
+      }],
+    });
+    await n.addListener("localNotificationActionPerformed", (a: any) => {
+      if (a?.notification?.extra?.tipo !== "pergunta_rastreamento") return;
+      if (a.actionId === "sim") void responderPergunta("sim");
+      else if (a.actionId === "nao") void responderPergunta("nao");
+      // "tap": abre o app; a pergunta aparece na tela.
+    });
+  } catch { acoesRegistradas = false; }
+}
+
+async function notificar(id: number, titulo: string, corpo: string, extra?: Record<string, unknown>) {
+  const n = notificacoes();
+  if (!n) return;
+  try {
+    await n.schedule({
+      notifications: [{
+        id, title: titulo, body: corpo, extra,
+        smallIcon: "ic_stat_icon_config_sample",
+        ...(extra?.tipo === "pergunta_rastreamento" ? { actionTypeId: TIPO_ACAO_PERGUNTA, ongoing: false } : {}),
+      }],
+    });
+  } catch { /* sem permissão: fica só o aviso na tela */ }
+}
+
+async function cancelarNotificacao(id: number) {
+  try { await notificacoes()?.cancel({ notifications: [{ id }] }); } catch { /* nada */ }
+}
+
+/** Executa as ações da máquina de estados. Pontos e eventos vão para a fila em ordem. */
+function executarAcoes(acoes: Acao[], sessaoId: string) {
+  for (const a of acoes) {
+    switch (a.tipo) {
+      case "evento": {
+        const e = a.evento;
+        emOrdem(() => armazem.adicionarEvento({
+          uid: e.uid, sessao_id: sessaoId, ms: e.ms, tipo: e.tipo,
+          t: new Date(e.ms).toISOString(),
+          de: e.de != null ? new Date(e.de).toISOString() : null,
+          ate: e.ate != null ? new Date(e.ate).toISOString() : null,
+          lat: e.lat != null ? Math.round(e.lat * 1e7) / 1e7 : null,
+          lon: e.lon != null ? Math.round(e.lon * 1e7) / 1e7 : null,
+          detalhes: e.detalhes,
+        }));
+        break;
+      }
+      case "reatribuir":
+        emOrdem(() => armazem.reatribuirPontos(sessaoId, a.de, a.ate, a.atribuicao));
+        break;
+      case "perguntar": {
+        const placa = estado.ativa?.placa ?? "da jornada";
+        void notificar(ID_NOTIF_PERGUNTA, `Você está dirigindo o veículo ${placa}?`,
+          "O celular voltou a andar depois do veículo estacionado. Responda para o trajeto contar certo.",
+          { tipo: "pergunta_rastreamento" });
+        break;
+      }
+      case "fechar_pergunta":
+        void cancelarNotificacao(ID_NOTIF_PERGUNTA);
+        break;
+      case "avisar_encerramento": {
+        atualizar({ avisoEncerramento: { motivo: a.motivo, em: a.em } });
+        const hora = new Date(a.em).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+        void notificar(ID_NOTIF_AVISO, "A jornada vai encerrar sozinha",
+          a.motivo === "fim_turno"
+            ? `Fim do turno às ${hora}. Se ainda estiver trabalhando, toque em "Estou dirigindo" ao sair com o veículo.`
+            : `Veículo parado há muito tempo: a jornada encerra às ${hora}. Se ainda estiver usando, toque em "Estou dirigindo".`);
+        break;
+      }
+      case "encerrar":
+        // Fora da cadeia: encerrarJornada espera a cadeia esvaziar.
+        void cadeia.then(() => encerrarJornada(a.motivo));
+        break;
+    }
+  }
+}
+
+function aplicarResultado(r: { ctx: ContextoAtribuicao; acoes: Acao[] }) {
+  const s = estado.ativa;
+  if (!s) return;
+  ctxAtrib = r.ctx;
+  guardarCtx();
+  executarAcoes(r.acoes, s.id);
+  publicarAtrib();
+}
+
+function tick() {
+  if (!ctxAtrib || !estado.ativa) return;
+  aplicarResultado(processarTick(ctxAtrib, Date.now(), cfgAtual()));
+}
+
+export async function responderPergunta(resposta: "sim" | "nao") {
+  if (!ctxAtrib || !estado.ativa) return;
+  aplicarResultado(responder(ctxAtrib, resposta, Date.now(), cfgAtual()));
+  void sincronizarAgora();
+}
+
+/** Botão "Estou dirigindo": volta a contar o trajeto para o veículo. */
+export async function retomarDirigindo() {
+  if (!ctxAtrib || !estado.ativa) return;
+  aplicarResultado(retomarManual(ctxAtrib, Date.now(), cfgAtual()));
+  atualizar({ avisoEncerramento: null });
+  void cancelarNotificacao(ID_NOTIF_AVISO);
+}
+
+async function ligarAtribuicao(sessao: SessaoFila, cfg: ConfigRastreamento | null) {
+  cfgJornada = cfg;
+  if (!cfg) {
+    try { cfgJornada = JSON.parse(localStorage.getItem(chaveAtribCfg(sessao.id)) ?? "null"); } catch { cfgJornada = null; }
+  } else {
+    localStorage.setItem(chaveAtribCfg(sessao.id), JSON.stringify(cfg));
+  }
+  try {
+    const guardado = localStorage.getItem(chaveAtrib(sessao.id));
+    ctxAtrib = guardado ? JSON.parse(guardado) : novoContexto(Date.parse(sessao.iniciada_em) || Date.now());
+  } catch {
+    ctxAtrib = novoContexto(Date.now());
+  }
+  void registrarAcoesNotificacao();
+
+  if (cfgJornada?.beacon) {
+    scanner = new ScannerBeacon(
+      cfgJornada.beacon,
+      (ms) => { if (ctxAtrib && estado.ativa) aplicarResultado(beaconVisto(ctxAtrib, ms, cfgAtual())); },
+      (status, erro) => atualizar({ beacon: status, beaconErro: erro }),
+    );
+    await scanner.iniciar();
+  } else {
+    atualizar({ beacon: "sem_beacon", beaconErro: null });
+  }
+
+  if (!relogioTick) relogioTick = setInterval(tick, INTERVALO_TICK_MS);
+  publicarAtrib();
+}
+
+async function desligarAtribuicao(sessaoId: string | null) {
+  if (relogioTick) { clearInterval(relogioTick); relogioTick = null; }
+  await scanner?.parar();
+  scanner = null;
+  ctxAtrib = null;
+  cfgJornada = null;
+  if (sessaoId) {
+    localStorage.removeItem(chaveAtrib(sessaoId));
+    localStorage.removeItem(chaveAtribCfg(sessaoId));
+  }
+  void cancelarNotificacao(ID_NOTIF_PERGUNTA);
+  atualizar({ beacon: "sem_beacon", beaconErro: null, beaconVistoEm: null, avisoEncerramento: null });
+  publicarAtrib();
+}
+
 async function ligarColeta(sessao: SessaoFila) {
   const modo = await iniciarColeta({
     onLeitura: (l) => {
       if (!estado.ativa || !deveGuardar(ultimaGuardada, l)) return;
       ultimaGuardada = l;
       const t = new Date(l.ms).toISOString();
-      armazem
+      let atribuicao: "confirmada" | "nao_confirmada" | "pessoal" = "confirmada";
+      if (ctxAtrib) {
+        const r = processarLeitura(ctxAtrib, { ms: l.ms, lat: l.lat, lon: l.lon, kmh: l.kmh }, cfgAtual());
+        atribuicao = r.atribuicao;
+        aplicarResultado(r);
+      }
+      emOrdem(() => armazem
         .adicionarPonto({
           uid: crypto.randomUUID(),
           sessao_id: sessao.id,
@@ -121,11 +429,12 @@ async function ligarColeta(sessao: SessaoFila) {
           rumo: l.rumo,
           precisao: l.precisao != null ? Math.round(l.precisao * 10) / 10 : null,
           alt: l.alt != null ? Math.round(l.alt * 10) / 10 : null,
+          atribuicao,
         })
         .then(() => {
           atualizar({ ultimoPontoEm: l.ms, erroGps: null, pendentes: estado.pendentes + 1 });
         })
-        .catch((e) => atualizar({ erroGps: `Falha ao guardar ponto: ${e?.message ?? e}` }));
+        .catch((e) => atualizar({ erroGps: `Falha ao guardar ponto: ${e?.message ?? e}` })));
     },
     onSimulada: () => atualizar({ leiturasSimuladas: estado.leiturasSimuladas + 1 }),
     onErro: (msg) => atualizar({ erroGps: msg }),
@@ -154,8 +463,18 @@ export async function prepararRastreamento(userId: string) {
   atualizar({ carregado: true, ativa: ativa && !ativa.encerrada_em ? ativa : null });
   await contarPendentes();
 
+  const motivoAuto = localStorage.getItem(`rastreamento_encerrada_auto:${userId}`) as MotivoEncerramento | null;
+  if (motivoAuto) atualizar({ encerradaAutomaticamente: motivoAuto });
+
   if (estado.ativa) {
+    await ligarAtribuicao(estado.ativa, null);
     await ligarColeta(estado.ativa).catch((e) => atualizar({ erroGps: e?.message ?? String(e) }));
+    // Atualiza parâmetros/beacon em segundo plano (vale a partir da próxima jornada se mudou o beacon).
+    void buscarConfigRastreamento(estado.ativa.vehicle_id).then((cfg) => {
+      if (cfg && estado.ativa) localStorage.setItem(chaveAtribCfg(estado.ativa.id), JSON.stringify(cfg));
+    });
+  } else {
+    void buscarConfigRastreamento(null);
   }
 
   if (!relogio) {
@@ -168,23 +487,42 @@ export async function prepararRastreamento(userId: string) {
 /** Logout: para a coleta deste usuário (os pontos ficam na fila). */
 export async function liberarRastreamento() {
   await pararColeta();
+  if (relogioTick) { clearInterval(relogioTick); relogioTick = null; }
+  await scanner?.parar();
+  scanner = null;
+  ctxAtrib = null;
   if (relogio) { clearInterval(relogio); relogio = null; }
   window.removeEventListener("online", aoVoltarRede);
   usuarioAtual = null;
   atualizar({ carregado: false, ativa: null });
 }
 
-export async function iniciarJornada(veiculo: { id: string; placa?: string | null }) {
+/**
+ * Inicia a jornada. `checkin: "qr"` quando o motorista leu o QR do veículo
+ * (vale para qualquer veículo); "atribuido" usa o veículo vinculado a ele e é
+ * recusado se a frota exigir QR.
+ */
+export async function iniciarJornada(
+  veiculo: { id: string; placa?: string | null },
+  opcoes: { checkin?: "atribuido" | "qr"; config?: ConfigRastreamento | null } = {},
+) {
   if (!usuarioAtual) throw new Error("Entre no app antes de iniciar a jornada.");
   if (estado.ativa) return estado.ativa;
+  const checkin = opcoes.checkin ?? "atribuido";
+
+  const cfg = opcoes.config !== undefined ? opcoes.config : await buscarConfigRastreamento(veiculo.id);
+  if (checkin === "atribuido" && cfg?.exigir_qr) {
+    throw new Error("A frota exige ler o QR Code do veículo para iniciar a jornada.");
+  }
 
   await pedirPermissaoNotificacao();
 
   const sessao: SessaoFila = {
     id: crypto.randomUUID(),
     vehicle_id: veiculo.id,
-    placa: veiculo.placa ?? null,
+    placa: veiculo.placa ?? cfg?.veiculo?.placa ?? null,
     user_id: usuarioAtual,
+    checkin,
     iniciada_em: new Date().toISOString(),
     encerrada_em: null,
     dispositivo: {
@@ -194,27 +532,55 @@ export async function iniciarJornada(veiculo: { id: string; placa?: string | nul
   };
 
   ultimaGuardada = null;
+  localStorage.removeItem(`rastreamento_encerrada_auto:${usuarioAtual}`);
+  atualizar({ encerradaAutomaticamente: null, avisoEncerramento: null });
+  // Jornada e contexto da atribuição existem antes do primeiro ponto.
+  await armazem.salvarSessao(sessao);
+  atualizar({ ativa: sessao });
+  await ligarAtribuicao(sessao, cfg);
   try {
     await ligarColeta(sessao);
   } catch (e: any) {
-    atualizar({ erroGps: e?.message ?? String(e) });
+    await desligarAtribuicao(sessao.id);
+    await armazem.removerPontosDaSessao(sessao.id).catch(() => 0);
+    await armazem.removerSessao(sessao.id).catch(() => {});
+    atualizar({ ativa: null, erroGps: e?.message ?? String(e) });
     throw e;
   }
-  await armazem.salvarSessao(sessao);
   localStorage.setItem(chaveAtiva(usuarioAtual), sessao.id);
   atualizar({ ativa: sessao, erroGps: null, leiturasSimuladas: 0 });
   void sincronizarAgora(true);
   return sessao;
 }
 
-export async function encerrarJornada() {
+/** Encerra a jornada. Com `motivo`, foi o app que encerrou sozinho (parado, fim do turno). */
+export async function encerrarJornada(motivo?: MotivoEncerramento) {
   const ativa = estado.ativa;
   if (!ativa) return;
   await pararColeta();
   ultimaGuardada = null;
-  const fechada = { ...ativa, encerrada_em: new Date().toISOString() };
+  await cadeia;   // pontos e eventos já decididos entram na fila antes do fechamento
+  const fechada: SessaoFila = {
+    ...ativa,
+    encerrada_em: new Date().toISOString(),
+    encerramento_motivo: motivo ?? "motorista",
+  };
   await armazem.salvarSessao(fechada);
-  if (usuarioAtual) localStorage.removeItem(chaveAtiva(usuarioAtual));
-  atualizar({ ativa: null });
+  await desligarAtribuicao(ativa.id);
+  if (usuarioAtual) {
+    localStorage.removeItem(chaveAtiva(usuarioAtual));
+    if (motivo) localStorage.setItem(`rastreamento_encerrada_auto:${usuarioAtual}`, motivo);
+  }
+  atualizar({ ativa: null, encerradaAutomaticamente: motivo ?? null });
+  if (motivo) {
+    void notificar(ID_NOTIF_AVISO, "Jornada encerrada automaticamente",
+      motivo === "fim_turno" ? "Fim do turno com o veículo parado." : "Veículo parado por muito tempo.");
+  }
   void sincronizarAgora(true);
+}
+
+/** Fecha o aviso de "jornada encerrada sozinha" mostrado ao abrir o app. */
+export function dispensarAvisoEncerramento() {
+  if (usuarioAtual) localStorage.removeItem(`rastreamento_encerrada_auto:${usuarioAtual}`);
+  atualizar({ encerradaAutomaticamente: null });
 }

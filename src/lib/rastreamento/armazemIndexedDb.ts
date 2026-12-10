@@ -5,13 +5,14 @@
  * fechar o app e a reiniciar o celular, e comporta os 50 mil pontos do limite
  * (localStorage, que o resto do app usa, para em ~5 MB).
  */
-import type { ArmazemRastreamento, PontoFila, SessaoFila } from "./fila";
+import type { ArmazemRastreamento, EventoFila, PontoFila, SessaoFila } from "./fila";
 import { ArmazemMemoria } from "./fila";
 
 const BANCO = "apice-rastreamento";
-const VERSAO = 1;
+const VERSAO = 2;          // 2: eventos da jornada (vínculo com o veículo)
 const PONTOS = "pontos";
 const SESSOES = "sessoes";
+const EVENTOS = "eventos";
 
 function req<T>(r: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -40,6 +41,9 @@ function abrir(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(SESSOES)) {
         db.createObjectStore(SESSOES, { keyPath: "id" });
+      }
+      if (!db.objectStoreNames.contains(EVENTOS)) {
+        db.createObjectStore(EVENTOS, { keyPath: "uid" }).createIndex("sessao_id", "sessao_id");
       }
     };
     r.onsuccess = () => resolve(r.result);
@@ -150,6 +154,54 @@ export class ArmazemIndexedDb implements ArmazemRastreamento {
     const tx = await this.tx([SESSOES], "readwrite");
     tx.objectStore(SESSOES).delete(id);
     await fim(tx);
+  }
+
+  async reatribuirPontos(sessaoId: string, de: number, ate: number, atribuicao: "confirmada" | "pessoal") {
+    const tx = await this.tx([PONTOS], "readwrite");
+    let n = 0;
+    await new Promise<void>((resolve, reject) => {
+      const c = tx.objectStore(PONTOS).index("sessao_id").openCursor(IDBKeyRange.only(sessaoId));
+      c.onsuccess = () => {
+        const cur = c.result;
+        if (!cur) return resolve();
+        const p = cur.value as PontoFila;
+        if (p.atribuicao === "nao_confirmada" && p.ms >= de && p.ms <= ate) {
+          cur.update({ ...p, atribuicao });
+          n++;
+        }
+        cur.continue();
+      };
+      c.onerror = () => reject(c.error);
+    });
+    await fim(tx);
+    return n;
+  }
+
+  async adicionarEvento(e: EventoFila) {
+    const tx = await this.tx([EVENTOS], "readwrite");
+    tx.objectStore(EVENTOS).put(e);
+    await fim(tx);
+  }
+
+  async eventosDaSessao(sessaoId: string, limite: number) {
+    const tx = await this.tx([EVENTOS], "readonly");
+    const todos = (await req(
+      tx.objectStore(EVENTOS).index("sessao_id").getAll(IDBKeyRange.only(sessaoId)),
+    )) as EventoFila[];
+    return todos.sort((a, b) => a.ms - b.ms).slice(0, limite);
+  }
+
+  async removerEventos(uids: string[]) {
+    if (uids.length === 0) return;
+    const tx = await this.tx([EVENTOS], "readwrite");
+    const s = tx.objectStore(EVENTOS);
+    for (const u of uids) s.delete(u);
+    await fim(tx);
+  }
+
+  async contarEventosDaSessao(sessaoId: string) {
+    const tx = await this.tx([EVENTOS], "readonly");
+    return req(tx.objectStore(EVENTOS).index("sessao_id").count(IDBKeyRange.only(sessaoId)));
   }
 }
 

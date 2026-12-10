@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { formatDistanceToNow } from "date-fns";
 import { ptBR } from "date-fns/locale";
-import { MapPin, Play, Square, RefreshCw, CloudOff, BatteryWarning, AlertTriangle } from "lucide-react";
+import {
+  MapPin, Play, Square, RefreshCw, CloudOff, BatteryWarning, AlertTriangle, QrCode, Bluetooth, Car, Clock,
+} from "lucide-react";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
@@ -10,6 +12,7 @@ import { useRastreamentoJornada } from "@/hooks/useRastreamentoJornada";
 import { useOnlineStatus } from "@/hooks/useOnlineStatus";
 import { bateriaSemRestricao, pedirBateriaSemRestricao } from "@/lib/rastreamento/coletor";
 import { useToast } from "@/hooks/use-toast";
+import { QrScannerModal } from "@/pages/app/sms/QrScannerModal";
 import { cn } from "@/lib/utils";
 
 const CHAVE_CONSENTIMENTO = "rastreamento_consentimento_v1";
@@ -31,6 +34,9 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
   const [confirmarFim, setConfirmarFim] = useState(false);
   const [ocupado, setOcupado] = useState(false);
   const [bateriaOk, setBateriaOk] = useState<boolean | null>(null);
+  const [lerQr, setLerQr] = useState(false);
+  /** Início pendente de consentimento: veículo atribuído (null) ou lido por QR. */
+  const [pendente, setPendente] = useState<{ id: string; placa: string | null; checkin: "atribuido" | "qr"; config?: any } | null>(null);
 
   useEffect(() => {
     if (j.ativa) bateriaSemRestricao().then(setBateriaOk);
@@ -40,23 +46,53 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
 
   const ativaOutroVeiculo = j.ativa && vehicle && j.ativa.vehicle_id !== vehicle.id;
 
-  const iniciar = async () => {
-    if (!vehicle) return;
+  const iniciar = async (alvo = pendente ?? (vehicle ? { id: vehicle.id, placa: vehicle.placa, checkin: "atribuido" as const } : null)) => {
+    if (!alvo) return;
     setOcupado(true);
     try {
-      await j.iniciarJornada({ id: vehicle.id, placa: vehicle.placa });
-      toast({ title: "Jornada iniciada", description: "O trajeto será registrado mesmo sem sinal de celular." });
+      await j.iniciarJornada(
+        { id: alvo.id, placa: alvo.placa },
+        { checkin: alvo.checkin, ...(alvo.config !== undefined ? { config: alvo.config } : {}) },
+      );
+      toast({
+        title: "Jornada iniciada",
+        description: `${alvo.placa ?? "Veículo"} — o trajeto será registrado mesmo sem sinal de celular.`,
+      });
     } catch (e: any) {
       toast({ title: "Não foi possível iniciar", description: e?.message ?? String(e), variant: "destructive" });
+    } finally {
+      setOcupado(false);
+      setPendente(null);
+    }
+  };
+
+  const pedirInicio = (alvo: NonNullable<typeof pendente>) => {
+    setPendente(alvo);
+    if (localStorage.getItem(CHAVE_CONSENTIMENTO)) void iniciar(alvo);
+    else setConsentir(true);
+  };
+
+  /** QR do veículo lido: confere a placa (online) e inicia com check-in por QR. */
+  const aoLerQr = async (id: string) => {
+    setLerQr(false);
+    setOcupado(true);
+    try {
+      const cfg = await j.buscarConfigRastreamento(id);
+      // Sem rede e sem cache: inicia assim mesmo; o servidor confere o veículo ao sincronizar.
+      const placa = cfg?.veiculo?.placa ?? null;
+      pedirInicio({ id, placa, checkin: "qr", config: cfg });
+    } catch (e: any) {
+      toast({ title: "QR não reconhecido", description: e?.message ?? String(e), variant: "destructive" });
     } finally {
       setOcupado(false);
     }
   };
 
-  const pedirInicio = () => {
-    if (localStorage.getItem(CHAVE_CONSENTIMENTO)) void iniciar();
-    else setConsentir(true);
-  };
+  const corAtrib = j.atribuicao === "dirigindo"
+    ? "bg-green-50 text-green-800 border-green-200"
+    : j.atribuicao === "movendo_nao_confirmado"
+      ? "bg-amber-50 text-amber-800 border-amber-300"
+      : "bg-slate-50 text-slate-600 border-slate-200";
 
   const encerrar = async () => {
     setOcupado(true);
@@ -99,16 +135,59 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
                 )}
               </div>
             </div>
+            {j.descricaoAtribuicao && (
+              <div className={cn("rounded-xl border px-3 py-2 text-xs flex items-center gap-2", corAtrib)}>
+                <Car className="h-4 w-4 flex-shrink-0" />
+                <span className="flex-1">{j.descricaoAtribuicao}</span>
+                {j.atribuicao !== "dirigindo" && (
+                  <button
+                    onClick={() => j.retomarDirigindo()}
+                    className="rounded-lg bg-green-600 px-2 py-1 text-[11px] font-semibold text-white"
+                  >
+                    Estou dirigindo
+                  </button>
+                )}
+              </div>
+            )}
+            {j.beacon !== "sem_beacon" && (
+              <p className={cn("text-xs flex items-center gap-1", j.beacon === "indisponivel" ? "text-amber-600" : "text-slate-500")}>
+                <Bluetooth className="h-3.5 w-3.5" />
+                {j.beacon === "indisponivel"
+                  ? `Beacon do veículo: ${j.beaconErro ?? "Bluetooth indisponível"} O app vai perguntar quando precisar.`
+                  : `Beacon do veículo: ${j.beaconVistoEm ? `visto ${haQuanto(j.beaconVistoEm)}` : "procurando…"}`}
+              </p>
+            )}
+            {j.avisoEncerramento && (
+              <p className="text-xs text-amber-700 flex gap-1">
+                <Clock className="h-3.5 w-3.5 flex-shrink-0 mt-0.5" />
+                {j.avisoEncerramento.motivo === "fim_turno" ? "Fim do turno" : "Veículo parado há muito tempo"}: a jornada encerra sozinha às{" "}
+                {new Date(j.avisoEncerramento.em).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}.
+              </p>
+            )}
             {ativaOutroVeiculo && (
               <p className="text-xs text-amber-600">A jornada ativa é de outro veículo. Encerre e inicie de novo com o veículo atual.</p>
             )}
           </>
         ) : (
-          <p className="text-sm text-slate-500">
-            {vehicle
-              ? "Inicie ao pegar o veículo. O GPS do celular registra o trajeto mesmo em obra sem sinal e envia quando a rede voltar."
-              : "Sem veículo vinculado a você. Peça ao gestor para atribuir um veículo."}
-          </p>
+          <>
+            {j.encerradaAutomaticamente && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 flex gap-2">
+                <Clock className="h-4 w-4 flex-shrink-0" />
+                <span className="flex-1">
+                  A última jornada foi encerrada sozinha ({j.encerradaAutomaticamente === "fim_turno" ? "fim do turno" : "veículo parado por muito tempo"}).
+                  Inicie de novo ao pegar o veículo.
+                </span>
+                <button onClick={() => j.dispensarAvisoEncerramento()} className="font-semibold">OK</button>
+              </div>
+            )}
+            <p className="text-sm text-slate-500">
+              {j.exigirQr
+                ? "Leia o QR Code colado no veículo para iniciar. O GPS registra o trajeto mesmo em obra sem sinal."
+                : vehicle
+                  ? "Inicie ao pegar o veículo. O GPS do celular registra o trajeto mesmo em obra sem sinal e envia quando a rede voltar."
+                  : "Sem veículo vinculado a você. Leia o QR Code do veículo que vai usar."}
+            </p>
+          </>
         )}
 
         {/* Fila e sincronização */}
@@ -158,18 +237,65 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
             <Square className="h-4 w-4" /> Encerrar jornada
           </button>
         ) : (
-          <button
-            onClick={pedirInicio}
-            disabled={!vehicle || ocupado}
-            className="w-full flex items-center justify-center gap-2 rounded-xl bg-green-600 py-3 text-sm font-semibold text-white active:scale-[0.98] disabled:opacity-50"
-          >
-            <Play className="h-4 w-4" /> Iniciar jornada{vehicle ? ` · ${vehicle.placa}` : ""}
-          </button>
+          <div className="space-y-2">
+            {vehicle && !j.exigirQr && (
+              <button
+                onClick={() => pedirInicio({ id: vehicle.id, placa: vehicle.placa, checkin: "atribuido" })}
+                disabled={ocupado}
+                className="w-full flex items-center justify-center gap-2 rounded-xl bg-green-600 py-3 text-sm font-semibold text-white active:scale-[0.98] disabled:opacity-50"
+              >
+                <Play className="h-4 w-4" /> Iniciar jornada · {vehicle.placa}
+              </button>
+            )}
+            <button
+              onClick={() => setLerQr(true)}
+              disabled={ocupado}
+              className={cn(
+                "w-full flex items-center justify-center gap-2 rounded-xl py-3 text-sm font-semibold active:scale-[0.98] disabled:opacity-50",
+                vehicle && !j.exigirQr
+                  ? "border border-slate-300 text-slate-700 dark:text-slate-200"
+                  : "bg-green-600 text-white",
+              )}
+            >
+              <QrCode className="h-4 w-4" /> {vehicle && !j.exigirQr ? "Outro veículo? Ler QR Code" : "Ler QR Code do veículo"}
+            </button>
+          </div>
         )}
       </div>
 
       {/* Consentimento (LGPD) — uma vez por aparelho */}
-      <AlertDialog open={consentir} onOpenChange={setConsentir}>
+      {lerQr && (
+        <QrScannerModal
+          title="QR Code do veículo"
+          hint="Aponte para o QR colado no veículo"
+          onScan={(id) => void aoLerQr(id)}
+          onClose={() => setLerQr(false)}
+        />
+      )}
+
+      {/* Pergunta: o celular voltou a andar depois de estacionar */}
+      <AlertDialog open={!!j.pergunta}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Você está dirigindo o veículo {j.pergunta?.placa ?? ""}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              O celular voltou a se mover depois que o veículo ficou estacionado
+              {j.pergunta ? ` (desde ${new Date(j.pergunta.desde).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })})` : ""}.
+              Até você responder, este trecho não conta no KM nem nas velocidades do veículo.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter className="flex-col gap-2 sm:flex-col">
+            <AlertDialogAction onClick={() => j.responderPergunta("sim")} className="w-full bg-green-600 hover:bg-green-700">
+              Sim, continuar
+            </AlertDialogAction>
+            <AlertDialogCancel onClick={() => j.responderPergunta("nao")} className="w-full mt-0">
+              Não, estou em outro veículo / a pé
+            </AlertDialogCancel>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={consentir} onOpenChange={(v) => { setConsentir(v); if (!v && !ocupado) setPendente(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Rastreamento durante a jornada</AlertDialogTitle>
@@ -186,7 +312,7 @@ export function RastreamentoJornadaCard({ vehicle }: { vehicle: { id: string; pl
             <AlertDialogAction
               onClick={() => {
                 localStorage.setItem(CHAVE_CONSENTIMENTO, new Date().toISOString());
-                void iniciar();
+                void iniciar(pendente);
               }}
             >
               Concordo e iniciar
