@@ -75,7 +75,7 @@ export function RastreamentoFrotaPanel({ vehicles, onVerTrajeto, onVerAlertas }:
   const inicioMes = new Date(agora.getFullYear(), agora.getMonth(), 1);
 
   const { data, isLoading, isFetching, error, refetch } = useQuery({
-    queryKey: ["rastreamento-frota", ids],
+    queryKey: ["rastreamento-frota", 2, ids],
     enabled: ids.length > 0,
     refetchInterval: 60_000,
     queryFn: async () => {
@@ -113,45 +113,54 @@ export function RastreamentoFrotaPanel({ vehicles, onVerTrajeto, onVerAlertas }:
         })),
       ]);
 
-      const ultimoEvento = new Map<string, string>();
-      for (const e of eventosRes.data ?? []) if (!ultimoEvento.has(e.sessao_id)) ultimoEvento.set(e.sessao_id, e.tipo);
-      const nome = new Map<string, string>((nomesRes.data ?? []).map((n: any) => [n.id, n.nome]));
-      const litros = new Map<string, number>();
-      for (const c of combRes.data ?? []) litros.set(c.vehicle_id, (litros.get(c.vehicle_id) ?? 0) + Number(c.litros ?? 0));
+      // Só JSON puro aqui: o cache das queries é salvo no localStorage (PersistQueryClientProvider)
+      // e Map/Set voltariam como {} ao recarregar a página.
+      const ultimoEvento: Record<string, string> = {};
+      for (const e of eventosRes.data ?? []) if (!(e.sessao_id in ultimoEvento)) ultimoEvento[e.sessao_id] = e.tipo;
+      const nome: Record<string, string> = {};
+      for (const n of nomesRes.data ?? []) nome[n.id] = n.nome;
+      const litros: Record<string, number> = {};
+      for (const c of combRes.data ?? []) litros[c.vehicle_id] = (litros[c.vehicle_id] ?? 0) + Number(c.litros ?? 0);
+      const estado: Record<string, any> = {};
+      for (const e of estadoRes.data ?? []) estado[e.vehicle_id] = e;
+      const alertas: Record<string, number> = {};
+      for (const a of alertasRes.data ?? []) alertas[a.vehicle_id] = (alertas[a.vehicle_id] ?? 0) + 1;
+      const kmMes: Record<string, number | null> = {};
+      for (const [id, km] of kms) kmMes[id] = km;
 
       return {
-        sessoes, ultimoEvento, nome, litros,
-        estado: new Map<string, any>((estadoRes.data ?? []).map((e: any) => [e.vehicle_id, e])),
-        beacons: new Set<string>((beaconsRes.data ?? []).map((b: any) => b.vehicle_id)),
-        alertas: (alertasRes.data ?? []).reduce((m: Map<string, number>, a: any) => m.set(a.vehicle_id, (m.get(a.vehicle_id) ?? 0) + 1), new Map<string, number>()),
-        kmMes: new Map<string, number | null>(kms),
+        versao: 2 as const,
+        sessoes, ultimoEvento, nome, litros, estado, alertas, kmMes,
+        beacons: (beaconsRes.data ?? []).map((b: any) => b.vehicle_id as string),
       };
     },
   });
 
   const linhas: Linha[] = useMemo(() => {
-    if (!data) return [];
+    // Cache salvo por uma versão anterior (com Map) não tem "versao": ignora até a nova busca chegar.
+    if (!data || (data as any).versao !== 2 || !Array.isArray(data.sessoes)) return [];
+    const beacons = new Set(data.beacons ?? []);
     return ativos.map((v) => {
       // Mais de uma jornada aberta é corrigido pelo banco; aqui vale a mais recente.
       const sessao = data.sessoes.filter((s) => s.vehicle_id === v.id)
         .sort((a, b) => b.iniciada_em.localeCompare(a.iniciada_em))[0] ?? null;
-      const est = data.estado.get(v.id);
+      const est = data.estado?.[v.id];
       const ultimaPosicao = est?.ultimo_device_time && est.ultima_latitude != null
         ? { em: est.ultimo_device_time, lat: est.ultima_latitude, lng: est.ultima_longitude }
         : null;
       const sinc = sessao?.ultima_sincronizacao_em ?? sessao?.iniciada_em ?? null;
       const semSincronizarMin = sessao && sinc ? Math.floor((Date.now() - new Date(sinc).getTime()) / 60_000) : null;
-      const kmMes = data.kmMes.get(v.id) ?? null;
-      const litrosMes = data.litros.get(v.id) ?? null;
+      const kmMes = data.kmMes?.[v.id] ?? null;
+      const litrosMes = data.litros?.[v.id] ?? null;
       return {
         v,
         sessao,
-        situacao: !sessao ? "sem_jornada" : EVENTOS_PARADO.has(data.ultimoEvento.get(sessao.id) ?? "") ? "estacionado" : "em_jornada",
-        motorista: sessao ? data.nome.get(sessao.employee_id) ?? "—" : null,
+        situacao: !sessao ? "sem_jornada" : EVENTOS_PARADO.has(data.ultimoEvento?.[sessao.id] ?? "") ? "estacionado" : "em_jornada",
+        motorista: sessao ? data.nome?.[sessao.employee_id] ?? "—" : null,
         ultimaPosicao,
         semSincronizarMin,
-        temBeacon: data.beacons.has(v.id),
-        alertas: data.alertas.get(v.id) ?? 0,
+        temBeacon: beacons.has(v.id),
+        alertas: data.alertas?.[v.id] ?? 0,
         kmMes,
         litrosMes: litrosMes && litrosMes > 0 ? litrosMes : null,
         eficiencia: kmMes && litrosMes && litrosMes > 0 ? kmMes / litrosMes : null,
